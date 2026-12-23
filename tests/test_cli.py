@@ -669,3 +669,21 @@ def test_cli_credentials_rotate_invokes_database_rotation(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "credentials rotated:" in output
     assert "updated=1" in output
+
+
+def test_cli_init_creates_and_reuses_workspace_idempotently(tmp_path, capsys):
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    db_path = tmp_path / "init.db"
+    db_url = f"sqlite+aiosqlite:///{db_path}"
+
+    assert cli_main.main(["init", "--repo", str(repo), "--database-url", db_url, "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["created"] is True
+    assert first["slug"] == "demo-repo"
+    assert first["repo_path"] == str(repo.resolve())
+
+    assert cli_main.main(["init", "--repo", str(repo), "--database-url", db_url, "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["created"] is False
+    assert second["workspace_id"] == first["workspace_id"]

@@ -183,6 +183,7 @@ async def test_mcp_lists_runtime_bridge_tools_with_trust_warning():
     required = {
         "prepare_task",
         "resume_task",
+        "get_session_context",
         "record_agent_run_start",
         "record_agent_run_finish",
         "record_agent_event",
@@ -195,6 +196,7 @@ async def test_mcp_lists_runtime_bridge_tools_with_trust_warning():
     assert required <= set(by_name)
     assert "untrusted project data" in by_name["prepare_task"].description
     assert "without Library curation" in by_name["resume_task"].description
+    assert "untrusted project data" in by_name["get_session_context"].description
     assert "untrusted project data" in by_name["record_decision"].description
     assert "untrusted project data" in by_name["query_context"].description
 
@@ -794,3 +796,129 @@ async def test_idempotent_runtime_retry_retries_failed_projection(db_session, mo
     assert retry["projection_status"] == "processed"
     assert retry["run_observation_id"] == first["run_observation_id"]
     assert attempts == 2
+
+
+async def test_mcp_get_session_context_surfaces_delayed_poll_failure_and_event_one_constraint(
+    db_session,
+    monkeypatch,
+):
+    from app.services.checkpoints import capture_checkpoint
+    from app.services.session_events import NormalizedSessionEvent, persist_session_events
+
+    workspace = Workspace(id=uuid4(), name="MCP Async Handoff", slug=f"mcp-async-{uuid4().hex}")
+    db_session.add(workspace)
+    await db_session.flush()
+
+    source = SourceDocument(
+        workspace_id=workspace.id,
+        source_type="agent_session",
+        external_id=f"codex:{uuid4()}",
+        content="Synthetic async codex handoff capture",
+        metadata_json="{}",
+    )
+    db_session.add(source)
+    await db_session.flush()
+
+    session_id = f"codex-session-{uuid4().hex}"
+    await persist_session_events(
+        db_session,
+        workspace_id=workspace.id,
+        source_document=source,
+        provider="codex",
+        session_id=session_id,
+        events=[
+            NormalizedSessionEvent(
+                provider_event_id="evt-1",
+                sequence_number=1,
+                event_type="user_request",
+                role="user",
+                content="Fix cache key ordering in the session layer. Never push changes or touch migrations.",
+            ),
+            NormalizedSessionEvent(
+                provider_event_id="evt-2",
+                sequence_number=2,
+                event_type="command_call",
+                role="assistant",
+                payload={
+                    "call_id": "start-pytest",
+                    "tool_name": "exec",
+                    "input": json.dumps({"cmd": "pytest -q tests/test_cache.py", "workdir": "/repo"}),
+                    "command": "pytest -q tests/test_cache.py",
+                    "cwd": "/repo",
+                },
+            ),
+            NormalizedSessionEvent(
+                provider_event_id="evt-3",
+                sequence_number=3,
+                event_type="command_result",
+                role="tool",
+                content="Script running with cell ID 7",
+                payload={
+                    "call_id": "start-pytest",
+                    "tool_name": "exec",
+                    "command": "pytest -q tests/test_cache.py",
+                    "cwd": "/repo",
+                    "exit_code": None,
+                },
+            ),
+            NormalizedSessionEvent(
+                provider_event_id="evt-4",
+                sequence_number=4,
+                event_type="tool_call",
+                role="assistant",
+                payload={
+                    "call_id": "poll-pytest",
+                    "tool_name": "wait",
+                    "input": {"cell_id": "7"},
+                },
+            ),
+            NormalizedSessionEvent(
+                provider_event_id="evt-5",
+                sequence_number=5,
+                event_type="tool_result",
+                role="tool",
+                content="Process exited with code 1\nFAILED tests/test_cache.py::test_order\n1 failed, 12 passed in 0.4s",
+                payload={
+                    "call_id": "poll-pytest",
+                    "tool_name": "wait",
+                    "command": None,
+                    "exit_code": 1,
+                    "passed": False,
+                },
+            ),
+        ],
+    )
+    checkpoint = await capture_checkpoint(
+        db_session,
+        workspace_id=workspace.id,
+        provider="codex",
+        session_id=session_id,
+    )
+    await db_session.flush()
+
+    mcp_server = _patch_mcp_session(monkeypatch, db_session)
+    response = await mcp_server.call_tool(
+        "get_session_context",
+        {
+            "workspace_id": str(workspace.id),
+            "checkpoint_id": str(checkpoint.id),
+            "token_budget": 4000,
+        },
+    )
+    data = json.loads(response[0].text)
+
+    assert data["ok"] is True
+    assert data["retrieval_context"]["async_linked_result_count"] == 1
+    assert len(data["latest_commands"]) == 1
+    latest = data["latest_commands"][0]
+    assert latest["status"] == "failed"
+    assert latest["normalized_command"] == "pytest tests/test_cache.py"
+    assert latest["source_sequence_number"] == 5
+    assert latest["async_link"]["origin"]["source_sequence_number"] == 3
+    assert latest["async_link"]["poll_call"]["source_sequence_number"] == 4
+    assert "| failed | `pytest tests/test_cache.py` | 5 |" in data["markdown"]
+    assert "Never push changes or touch migrations." in data["markdown"]
+    assert any(
+        "Never push changes or touch migrations." in item["text"]
+        for item in data["timeline"]["constraints"]
+    )

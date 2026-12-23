@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
 import json
+from pathlib import Path
 import tomllib
 
 
@@ -17,6 +16,7 @@ FRONTEND_PACKAGE = Path("frontend/package.json")
 DOCTOR_SCRIPT = Path("scripts/doctor.sh")
 SELF_HOST_SCRIPT = Path("scripts/self-host.sh")
 SMOKE_SCRIPT = Path("scripts/smoke.sh")
+BENCH_SCRIPT = Path("scripts/bench_handoff.py")
 LICENSE = Path("LICENSE")
 NOTICE = Path("NOTICE")
 THIRD_PARTY_NOTICES = Path("THIRD_PARTY_NOTICES.txt")
@@ -24,41 +24,33 @@ SELF_HOST_DOC = Path("docs/self-hosting.md")
 LICENSING_DOC = Path("docs/licensing.md")
 DEMO_DOC = Path("docs/demo.md")
 MCP_DOC = Path("docs/mcp.md")
+BENCHMARKS_DOC = Path("docs/benchmarks/README.md")
 MCP_EXAMPLES_DIR = Path("examples/mcp")
 BOARD_DEMO_IMAGE = Path("docs/assets/board-inspector-demo.jpg")
 QUERY_DEMO_IMAGE = Path("docs/assets/query-trace-demo.jpg")
 
 
-def test_readme_documents_honest_setup_deployment_and_contributing_paths():
+def test_readme_documents_quickstart_benchmarks_mcp_and_mit_license():
     text = README.read_text(encoding="utf-8")
     env_example = ENV_EXAMPLE.read_text(encoding="utf-8")
     gitignore = GITIGNORE.read_text(encoding="utf-8")
 
     assert "github.com/your-org/daemonstate.git" not in text
     assert "git clone https://github.com/Darshan174/DaemonState.git daemonstate" in text
+    assert "daemonstate prepare" in text
+    assert "daemonstate init --repo ." in text
+    assert "scripts/bench_handoff.py" in text
+    assert "AsyncResultLinker" in text
+    assert "SessionTimeline" in text
+    assert "```mermaid" in text
     assert "bash scripts/self-host.sh" in text
     assert "bash scripts/doctor.sh --bare-metal" in text
     assert "bash scripts/setup.sh" in text
-    assert "Node.js 20.19+ on the 20.x line" in text
-    assert "22.13+ on the 22.x line, or 24+" in text
     assert "[CONTRIBUTING.md](CONTRIBUTING.md)" in text
-    assert "It is not a production hardening guide" in text
-    assert "There are no built-in Codex" not in text
-    assert "requests a new composer" in text
-    assert "verifies the selected provider bundle" in text
-    assert "Command-V remains explicitly" in text
-    assert "Neither path starts or submits a provider turn" in text
-    assert "There is no system-wide agent monitor" in text
-    assert "local harness is the path that independently inspects Git state" in " ".join(text.split())
-    assert "Continue automatically captures the selected session tip" in text
-    assert "Explain and agent brief" in text
-    assert "rather than every UI" in " ".join(text.split())
-    assert "The API preserves revisions and enforces access scopes" in text
-    assert "| Library |" in text
-    assert "| Memory |" in text
-    assert "source-available" in text
-    assert "Sustainable Use License 1.0" in text
+    assert "not a production hardening guide" in text
+    assert "MIT License" in text
     assert "[Self-hosting](docs/self-hosting.md)" in text
+    assert "[Demo walkthrough](docs/demo.md)" in text
     assert "fly launch" not in text
 
     assert "DATABASE_URL=sqlite+aiosqlite:///data/context.db" in env_example
@@ -68,13 +60,14 @@ def test_readme_documents_honest_setup_deployment_and_contributing_paths():
     assert "GOOGLE_CLIENT_ID=" in env_example
     assert "SLACK_CLIENT_ID=" in env_example
     assert "!.env.example" in gitignore
+    assert "output/" in gitignore
 
 
-def test_pyproject_exposes_source_available_metadata():
+def test_pyproject_exposes_mit_open_source_metadata():
     data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     project = data["project"]
 
-    assert project["license"] == "SUL-1.0"
+    assert project["license"] == "MIT"
     assert project["license-files"] == [
         "LICENSE",
         "NOTICE",
@@ -84,7 +77,7 @@ def test_pyproject_exposes_source_available_metadata():
     assert "DaemonState contributors" in {author["name"] for author in project["authors"]}
     assert "self-hosted" in project["keywords"]
     assert "knowledge-graph" in project["keywords"]
-    assert "License :: OSI Approved :: MIT License" not in project["classifiers"]
+    assert "License :: OSI Approved :: MIT License" in project["classifiers"]
     assert "Framework :: FastAPI" in project["classifiers"]
     assert project["urls"]["Repository"] == "https://github.com/Darshan174/DaemonState"
     assert project["urls"]["Issues"] == "https://github.com/Darshan174/DaemonState/issues"
@@ -131,18 +124,13 @@ def test_license_and_self_hosting_contracts_are_explicit():
     compose = COMPOSE.read_text(encoding="utf-8")
     script = SELF_HOST_SCRIPT.read_text(encoding="utf-8")
     package = json.loads(FRONTEND_PACKAGE.read_text(encoding="utf-8"))
-    normalized_license = " ".join(license_text.split())
 
-    assert hashlib.sha256(LICENSE.read_bytes()).hexdigest() == (
-        "73a310b6732d14a636e10a5d6dcf9ca7122ff7870ef06dfa07a872ddb152752a"
-    )
-    assert "internal business purposes" in normalized_license
-    assert "free of charge for non-commercial purposes" in normalized_license
-    assert "Versions through 0.2.0" in licensing
-    assert "3bec08178c8dbf2517de1dbc6ec0db7bab21bb89" in licensing
-    assert "source-available" in licensing
-    assert package["license"] == "SUL-1.0"
+    assert "MIT License" in license_text
+    assert "Permission is hereby granted, free of charge" in license_text
+    assert "MIT License" in licensing
+    assert package["license"] == "MIT"
     assert "Darshan174" in NOTICE.read_text(encoding="utf-8")
+    assert "MIT License" in NOTICE.read_text(encoding="utf-8")
     assert "SIL OPEN FONT LICENSE Version 1.1" in THIRD_PARTY_NOTICES.read_text(
         encoding="utf-8"
     )
@@ -160,21 +148,18 @@ def test_license_and_self_hosting_contracts_are_explicit():
     assert "SERVE_FRONTEND=false" in self_hosting
 
 
-def test_readme_is_short_plain_language_and_uses_the_product_logo():
+def test_readme_is_scannable_and_benchmarks_are_sanitized():
     readme = README.read_text(encoding="utf-8")
     demo_doc = DEMO_DOC.read_text(encoding="utf-8")
 
-    assert len(readme.splitlines()) <= 280
+    assert len(readme.splitlines()) <= 240
     assert '<img src="frontend/public/favicon.svg"' in readme
-    assert "Founders and non-technical users" in readme
-    assert "Developers" in readme
-    assert "durable Project Context foundation" in readme
-    assert "We have not proven that yet" in " ".join(readme.split())
-    assert "DaemonState is not another coding agent" in readme
-    assert "![" not in readme
-    assert "docs/assets/board-inspector-demo.jpg" not in readme
-    assert "docs/assets/query-trace-demo.jpg" not in readme
-    assert "[Demo walkthrough](docs/demo.md)" in readme
+    assert BENCH_SCRIPT.is_file()
+    assert BENCHMARKS_DOC.is_file()
+    for benchmark_file in Path("docs/benchmarks").glob("*.md"):
+        content = benchmark_file.read_text(encoding="utf-8")
+        assert "/Users/" not in content, f"Absolute local path leaked in {benchmark_file}"
+
     assert BOARD_DEMO_IMAGE.is_file()
     assert BOARD_DEMO_IMAGE.stat().st_size > 10_000
     assert QUERY_DEMO_IMAGE.is_file()
@@ -190,7 +175,7 @@ def test_mcp_examples_match_real_cli_entrypoint():
     readme = README.read_text(encoding="utf-8")
     mcp_doc = MCP_DOC.read_text(encoding="utf-8")
 
-    assert "[MCP examples](examples/mcp/)" in readme
+    assert "examples/mcp/" in readme
     assert "[examples/mcp](../examples/mcp/)" in mcp_doc
 
     installed = json.loads((MCP_EXAMPLES_DIR / "installed-cli.json").read_text(encoding="utf-8"))

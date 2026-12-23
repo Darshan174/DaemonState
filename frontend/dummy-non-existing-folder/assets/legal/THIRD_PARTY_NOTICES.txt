@@ -1,6 +1,6 @@
 DaemonState incorporates the third-party components listed below.
-These components are not licensed under SUL-1.0 and retain their
-respective copyright and license terms.
+These components are not licensed under the MIT License for DaemonState and
+retain their respective copyright and license terms.
 
 ========================================================================
 Archivo variable font 5.3.0 — SIL Open Font License 1.1

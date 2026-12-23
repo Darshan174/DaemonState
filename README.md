@@ -1,273 +1,198 @@
 <p align="center">
-  <img src="frontend/public/favicon.svg" width="88" height="88" alt="DaemonState logo">
+  <img src="frontend/public/favicon.svg" width="72" height="72" alt="DaemonState logo">
 </p>
 
 <h1 align="center">DaemonState</h1>
 
 <p align="center">
-  Continue the work. Not the explanation.
+  <strong>Stop losing test outcomes, early constraints, and working state when handing off long coding sessions between Claude Code, Codex, and OpenCode.</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Darshan174/DaemonState/releases"><img alt="Version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-171713"></a>
-  <a href="https://github.com/Darshan174/DaemonState/blob/main/LICENSE"><img alt="SUL 1.0 license" src="https://img.shields.io/badge/license-SUL--1.0-d9ff68"></a>
-  <img alt="Python 3.12 or newer" src="https://img.shields.io/badge/python-%E2%89%A53.12-3776AB">
-  <img alt="Active alpha" src="https://img.shields.io/badge/status-active%20alpha-f59e0b">
+  <a href="https://github.com/Darshan174/DaemonState/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Darshan174/DaemonState/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Darshan174/DaemonState/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg"></a>
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB">
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="docs/README.md">Documentation</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a> ·
-  <a href="SECURITY.md">Security</a>
+  <a href="#3-command-quickstart">Quickstart</a> ·
+  <a href="#architecture-naive-transcript-dump-vs-daemonstate">Architecture</a> ·
+  <a href="#benchmarks--evaluation-receipts">Benchmarks</a> ·
+  <a href="#connect-via-mcp-claude-code--codex--cursor">MCP</a> ·
+  <a href="docs/benchmarks/README.md">Eval Reports</a>
 </p>
 
-**Portable project context that follows your work across Codex, Claude Code, and
-OpenCode.**
+<!-- TODO: Replace with 45-second split-screen demo GIF/MP4 (Claude Code -> DaemonState -> Codex/Cursor handoff) -->
+> **[45-second split-screen demo placeholder — Claude Code → Codex handoff showing delayed `pytest` poll linking, piped exit-0 rejection, and Event #1 constraint survival via MCP]**
 
-DaemonState is a local, source-backed continuity layer for AI coding agents. It
-discovers project-scoped Codex, Claude Code, and OpenCode sessions, reconciles
-their working state with the repository, and produces verified context for the
-next session.
+---
 
-It is built for developers, founders, and small teams that use more than one
-coding agent and are tired of rebuilding the project story in every new chat.
-DaemonState is not another coding agent, a generic RAG product, or an autonomous
-project manager. It prepares and delivers context to tools you already use.
+## The Bug It Solves
 
-> **Active alpha.** The complete product is self-hosted. Core local workflows
-> work today, but several browser inspection/setup surfaces are still under
-> construction. DaemonState 0.3.0 is source-available under SUL-1.0; it is not
-> an OSI-approved open-source release.
+When you switch coding agents mid-task (or resume after context compaction), pasting the last 8K tokens of a transcript silently breaks the receiving agent in four reproducible ways:
 
-## What works today
+1. **Orphaned async test results:** Harnesses run long checks in the background (`exec` → `cell_id`, `exec_command` → `session_id`, `Bash` → `bash_id`). The actual pass/fail arrives dozens of events later in a `wait` / `write_stdin` / `BashOutput` poll with `command: null`. Naive tail dumps either drop the origin command or report `pytest` as "still running" after it already failed (`5/6` real sessions in our held-out corpus hit this).
+2. **Exit-code lies from shell pipelines:** `pytest tests/ -q 2>&1 | tail -50` exits `0` because `tail` succeeded—even when tests failed.
+3. **Stale failures outliving passing reruns:** An earlier `pytest tests/test_graph.py -k dedupe` failure stays visible after a later unfiltered `pytest tests/` pass already cleared it, causing the next agent to re-debug fixed code.
+4. **Constraint starvation:** Early user guardrails (`"never push"`, `"keep it zero-cost"`) get evicted by tool output in 2,000–5,000+ event sessions.
 
-| Surface | Status | Current behavior |
-|---|---|---|
-| Continue | Available in the dashboard | Selects the newest eligible in-project local session, captures its current tip, verifies the checkpoint against the repository, copies a Session Context, and requests a new composer in Codex, Claude, or OpenCode on macOS. The user reviews and submits it. |
-| Library | Available in the dashboard | Discovers local Codex, Claude Code, and OpenCode history; filters it to the workspace; groups sessions by harness and topic; and exposes captured recovery checkpoints. Historical choices never replace Continue's newest-session rule. |
-| Execute | Available in the dashboard | Compiles and previews an objective-independent Workspace Context, then lets the user choose up to three eligible Session Contexts from Library for side-by-side review or copying. |
-| Workspace Context | Available through Execute and `POST /api/context/prepare` | Deterministically indexes the repository and combines product claims, capabilities, architecture, implementation traces, declared commands, current repository state, and eligible durable knowledge in a hash-bound `workspace_foundation.v2` artifact. Compilation does not run repository commands. |
-| Memory | Available through the Execute inspector and API | Separates active, review-needed, historical, superseded, and conflicting project facts. Only mechanically verified, human-confirmed, or independently corroborated facts can enter the durable Project Context foundation. |
-| Evidence, Sources, Integrations | Backend available; dashboard under construction | The source, graph, query, memory, connector, and revision APIs are implemented. Explain and agent brief actions can compile source-backed output. The API preserves revisions and enforces access scopes, but these three top-level browser routes are intentionally covered by a work-in-progress gate. |
-| CLI and MCP | Available | Compile task context, continue work in a local provider CLI, index/watch repositories, ingest/query evidence, run measured harnesses, or expose a local stdio MCP server. They expose the core runtime rather than every UI view. |
-| macOS floating control | Optional | Verifies, copies, and can paste Workspace or Session Context into the editor that previously had focus. It never presses Return or submits a message. |
+**DaemonState** is a local, **zero-LLM, deterministic** context compiler and MCP server that reconstructs verified session state in **~36–195 ms** (and ~407 ms on 5,200+ event marathons) with byte-exact SHA-256 source locators—without re-executing untrusted commands from session history.
 
-Founders and non-technical users can inspect the plain-language context and
-evidence summaries; Developers can audit the exact repository state,
-provenance, exclusions, checks, and next action.
+---
 
-Better context may help older, cheaper, or open models do more useful work. We
-have not proven that yet. The included harness records comparisons, but it does
-not turn observed runs into a causal model-equivalence claim.
+## Architecture: Naive Transcript Dump vs. DaemonState
 
-## The context model
+```mermaid
+flowchart LR
+    subgraph Raw["Naive Last-8K Transcript Dump"]
+        R1["Event #12: exec('pytest .')"] --> R2["Event #13: 'Script running (cell_id=7)'"]
+        R2 -. "evicted or unlinked" .-> R3["Event #89: wait(cell_id=7)<br/>command=null | 1 failed, 573 passed"]
+        R3 --> R4["Receiving Agent:<br/>sees stale 'running' or loses command,<br/>drops Event #1 constraints"]
+    end
 
-DaemonState keeps project-wide truth separate from one session's working state.
-The durable Project Context foundation is delivered in the product as
-**Workspace Context**.
-
-| Context | Contains | Deliberately excludes |
-|---|---|---|
-| Workspace Context | Product purpose, supported capabilities, architecture, workflows, commands, repository state, durable decisions, conventions, constraints, and evidence-backed risks. | The selected prompt, task ranking, one session's failed attempts, transient blockers, and unverified session claims. |
-| Session Context | One session's goal, acceptance criteria, progress, decisions, failed attempts, changed files, verification, blockers, scope, and exact next action. | Unrelated sessions and unsupported claims about project-wide truth. |
-
-Continue automatically captures the selected session tip as an immutable
-checkpoint before handoff. It compares that checkpoint with the current
-repository and never replays commands imported from the session. A direct copy
-must pass its context-specific quality and integrity gates.
-
-## Quick start
-
-Choose the workstation install for local session discovery and coding-agent
-handoff. Choose Docker for the dashboard, API, demo, and read-only repository
-inspection.
-
-### Workstation install
-
-Requirements: Git, Python 3.12+, npm, and Node.js 20.19+ on the 20.x line,
-22.13+ on the 22.x line, or 24+. Browser-to-desktop Continue currently requires
-macOS, the Swift toolchain supplied by Xcode Command Line Tools, and an
-installed Codex, Claude, or OpenCode desktop app. Setup prebuilds the native
-paste helper used by the cards.
-
-```bash
-git clone https://github.com/Darshan174/DaemonState.git daemonstate
-cd daemonstate
-bash scripts/doctor.sh --bare-metal
-bash scripts/setup.sh
-bash scripts/start.sh
+    subgraph DS["DaemonState Deterministic Pipeline (0 LLM calls)"]
+        direction LR
+        E["Capture-Bounded<br/>Session Events"] --> AL["AsyncResultLinker<br/>(cell_id / session_id / bash_id<br/>+ fail-closed ambiguity guard)"]
+        AL --> CO["CheckIdentity + CheckOutcomes<br/>(strips tail/tee, rejects piped exit=0,<br/>monotonic scope supersession)"]
+        AL --> TL["SessionTimeline<br/>(scans 100% of capture;<br/>pins all user requests & constraints)"]
+        CO --> RRF["Query-Free 4-Way RRF<br/>(35% pinned intent + 30% recency<br/>+ literal supersession + injection/secret gate)"]
+        TL --> RRF
+        RRF --> OUT["Verified Handoff Pack<br/>(Latest Check Table + Timeline +<br/>SHA-256 Excerpts via MCP / CLI / API)"]
+    end
 ```
 
-Open <http://localhost:8000>, then:
+### Core Modules to Inspect First
 
-1. Connect one local Git repository as a workspace.
-2. Open **Library** and confirm that in-project local sessions were discovered.
-3. Use **Continue** for the newest eligible session, or **Execute** to compile
-   Workspace Context and select historical Session Contexts.
-4. Preview every handoff before copying or opening another coding app.
+Start here to audit the deterministic state engine (~1,680 LOC total, zero LLM dependencies):
 
-For frontend hot reload, run `bash scripts/dev.sh`; Vite serves the development
-UI at <http://localhost:5000> and the API remains at port 8000.
-
-### Personal Docker
-
-Requirements: Git, Docker, and Docker Compose v2 with `up --wait` support.
-
-```bash
-git clone https://github.com/Darshan174/DaemonState.git daemonstate
-cd daemonstate
-bash scripts/self-host.sh
-```
-
-Open <http://127.0.0.1:8000>. Docker includes PostgreSQL/pgvector, migrations,
-the API/dashboard, and the connector worker. The selected project is mounted
-read-only at `/workspace`; the container cannot discover host-only agent
-history, open desktop apps, or edit the repository. This personal profile is
-loopback-only. It is not a production hardening guide; see
-[Self-hosting](docs/self-hosting.md).
-
-### Seed the demo
-
-```bash
-curl -X POST http://localhost:8000/api/seed-demo \
-  -H 'content-type: application/json' \
-  -d '{}'
-```
-
-Select **DaemonState Demo** in the workspace chooser. Demo records are clearly
-marked and never create fake connector authentication. See the
-[Demo walkthrough](docs/demo.md).
-
-## CLI
-
-The CLI is installed into `.venv/bin/daemonstate` by `scripts/setup.sh`. Activate
-the environment or call that path directly.
-
-Compile a task pack without starting an agent:
-
-```bash
-daemonstate prepare "fix the failing import flow" \
-  --workspace-id <workspace-uuid> \
-  --repo . \
-  --out context.md \
-  --manifest-out context.json
-```
-
-Resolve the current task and run a fresh local provider session:
-
-```bash
-daemonstate continue \
-  --workspace-id <workspace-uuid> \
-  --repo . \
-  --into codex
-```
-
-Use `--into claude` or `--into opencode` for another provider. Unlike the
-browser's reviewable composer handoff, this path runs the provider CLI
-non-interactively, observes bounded repository/output evidence, and evaluates
-requirement-linked checks. It never adds permission-bypass flags. A provider
-exit code or success message is not proof that the task is complete.
-
-Other entry points include `ingest`, `query`, `repo index`, `repo watch`,
-`harness run`, `harness report`, `eval`, `worker sync`, `db`, `credentials`, and
-`mcp`. See the [CLI reference](docs/cli-reference.md) and
-[MCP examples](examples/mcp/).
-
-## Architecture
-
-```text
-Local sessions + repository + configured sources
-                         |
-                         v
-        source revisions and repository observations
-                         |
-             +-----------+-----------+
-             |                       |
-             v                       v
-    Workspace Context          Session Context
-  (project-wide parent)       (task-specific child)
-             \                       /
-              +----------+----------+
-                         v
-       browser handoff, CLI execution, or MCP
-```
-
-The backend is FastAPI with async SQLAlchemy. Workstation installs default to
-SQLite; Docker uses PostgreSQL with pgvector. The dashboard is React, Vite, and
-TanStack Query. Provider ingestion is source-first: raw content is preserved
-before facts or relationships are extracted.
-
-## Supported sources
-
-“Available” means a tested backend path can create source documents when it is
-configured; it does not mean its dashboard onboarding is finished.
-
-| Source | Status |
+| Module | Responsibility |
 |---|---|
-| Local repositories, uploads, and direct file ingestion | Available |
-| Local/imported Codex, Claude Code, OpenCode, and generic AI context | Available |
-| GitHub issues and pull requests | Available with a personal access token |
-| Slack | Available with a Slack app or managed OAuth URL |
-| Gmail and Google Drive | Available with Google OAuth |
-| Discord, Zoom, and Wispr Flow | Coming soon |
-| Notion | Not catalogued in this release |
+| [`app/services/session_async_results.py`](app/services/session_async_results.py) | `AsyncResultLinker`: binds delayed `wait` / `write_stdin` / `BashOutput` poll results (including cell→session handoffs & static single-literal wrapped polls) back to origin commands; fails closed on `Promise.all` or handle collisions. |
+| [`app/services/check_identity.py`](app/services/check_identity.py) | `parse_check_command` & `covers_check`: shell-aware normalization (strips `tail`/`head`/`tee`/`2>&1`, refuses compound promotion) and conservative monotonic pytest-scope supersession. |
+| [`app/services/check_outcomes.py`](app/services/check_outcomes.py) | `verification_outcome`: refuses to trust exit code `0` on piped commands; parses line-anchored summaries for `pytest`, `ruff`, `vitest`, `jest`, `swift`, `tsc`, `cargo`, `go`, `npm`. |
+| [`app/services/session_timeline.py`](app/services/session_timeline.py) | `SessionTimeline`: scans the entire capture beyond the 5,000-event excerpt window so early user requests and constraints are never evicted. |
+| [`app/services/session_retrieval.py`](app/services/session_retrieval.py) | `load_session_retrieval_context` & `select_retrieval_context`: capture-bounded streaming, structured-secret & prompt-injection gating, literal supersession, and 4-way RRF selection within a strict token ceiling. |
+| [`app/mcp/server.py`](app/mcp/server.py) | Stdio MCP server exposing `get_session_context`, `resume_task`, `prepare_task`, `query_context`, and append-only run observation tools. |
 
-## Honest boundaries
+---
 
-- Browser Continue copies the complete context, dispatches a local macOS URL,
-  verifies the selected provider bundle, and requests a native paste. Codex and
-  Claude links are prompt-free. OpenCode receives only a fresh, non-sensitive
-  marker used to identify and replace its normal chat composer; its terminal,
-  shell mode, and generic Command-V fallback are never accepted. For Codex and
-  Claude, Command-V remains explicitly unverified.
-  Neither path starts or submits a provider turn.
-- There is no system-wide agent monitor. Library scans when requested, Continue
-  discovers the latest local session, and configured integrations report their
-  own events.
-- Session Context copy in Execute currently requires at least two detected
-  provider compactions. Recovery checkpoints remain visible before that gate.
-- The local harness is the path that independently inspects Git state and
-  commands. HTTP and MCP observation records may include caller-supplied facts.
-- Scrutiny is deterministic evidence checking, not autonomous code review.
-- The hardened deployment is single-tenant and single-host. It provides no
-  browser login, multi-host failover, or multi-region recovery.
+## Benchmarks & Evaluation Receipts
 
-## Documentation
+### 1. Reproducible Failure-Mode & Latency Benchmark (`scripts/bench_handoff.py`)
 
-Start with the [documentation home](docs/README.md).
+Measured locally on in-memory SQLite (`0` LLM calls, zero external DB, 4K DaemonState budget vs. naive last-8K transcript tail):
 
-- [Getting started](docs/getting-started.md)
-- [Product guide](docs/product-guide.md)
-- [Configuration](docs/configuration.md)
-- [CLI reference](docs/cli-reference.md)
-- [HTTP API](docs/api-reference.md)
-- [Architecture](docs/architecture.md)
-- [Continuation runtime](docs/continuation-runtime.md)
-- [Workspace Foundation Compiler](docs/workspace-foundation-compiler.md)
-- [Connectors](docs/connectors.md)
-- [Self-hosting](docs/self-hosting.md)
-- [Production runbook](docs/production-runbook.md)
-- [Changelog](CHANGELOG.md)
+| Failure Mode (Events) | Naive Last-8K Tail (Checks / Constraint / Safety) | DaemonState 4K (Checks / Constraint / Safety) | Latency (ms) | Tokens |
+| --- | --- | --- | ---: | ---: |
+| Delayed Codex exec -> wait(cell_id) failure (600) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 53.3 ms | 3,939 |
+| Cell -> PTY session handoff + stale re-poll (409) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 35.8 ms | 3,966 |
+| Piped `pytest \| tail -50` exit_code=0 mask (452) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 43.1 ms | 3,956 |
+| Monotonic pytest scope supersession + ruff fail (384) | 2/2 + stale fail · FAIL · PASS | **2/2 · PASS · PASS** | 36.0 ms | 3,958 |
+| 5,203-event marathon + injection & secret gate (5,203) | 1/1 · FAIL · FAIL | **1/1 · PASS · PASS** | 407.1 ms | 3,938 |
 
-## Contributing and security
-
-Bug reports and product feedback are welcome. Outside code and documentation
-submissions are temporarily paused until a contributor agreement is available;
-read [CONTRIBUTING.md](CONTRIBUTING.md) before sending implementation material.
-Report vulnerabilities through the process in [SECURITY.md](SECURITY.md), not a
-public issue.
-
-Maintainers can run the local CI-equivalent checks with:
+Reproduce in under 1 second:
 
 ```bash
-bash scripts/smoke.sh
+.venv/bin/python scripts/bench_handoff.py
 ```
 
-## License
+### 2. Blinded Cross-Agent Comprehension (Real Held-Out Captures)
 
-DaemonState 0.3.0 and later use the source-available Sustainable Use License 1.0
-(`SUL-1.0`). Personal, noncommercial, and internal business self-hosting are
-allowed; paid product or service use is not. The final MIT-licensed source is
-commit `3bec08178c8dbf2517de1dbc6ec0db7bab21bb89`. See [LICENSE](LICENSE) and
-[Licensing](docs/licensing.md).
+Fresh receiving agents (no tools, no transcript access) scored by anonymous graders against frozen gold rubrics (`0` LLM calls used to build context; full reports in [`docs/benchmarks/`](docs/benchmarks/README.md)):
+
+| Evaluation Suite | Arm | Score | Recorded Facts Fully Answered | Wrong / Stale Claims | Report |
+|---|---|---:|---:|---:|---|
+| **Held-out v2** (3 unseen sessions, 24 Qs) | Raw transcript (last 8K) | 17 / 48 | 3 / 21 (14%) | 0 | [report](docs/benchmarks/heldout-comprehension-2026-10-17.md) |
+| **Held-out v2** (same 3 sessions) | **DaemonState 8K (v6 / v7)** | **33–34 / 48** | **9–10 / 21 (43–48%)** | 0–1 | [report](docs/benchmarks/heldout-comprehension-2026-10-17.md) |
+| **Brutal Held-out** (4 unseen sessions, up to 3,458 events, 40 Qs) | Raw transcript (last 8K) | 17 / 80 | 1 / 36 (3%) | 0 | [report](docs/benchmarks/brutal-heldout-2026-10-18.md) |
+| **Brutal Held-out** (same 4 sessions) | **DaemonState 8K (v9)** | **47 / 80** | **13 / 36 (36%)** | 1* | [report](docs/benchmarks/brutal-heldout-2026-10-18.md) |
+| **Continue Handoff** (3 unseen sessions, 24 Qs) | Continue brief only | 16 / 48 | 5 / 24 (21%) | 3 | [report](docs/benchmarks/continue-handoff-2026-11-25.md) |
+| **Continue Handoff** (same 3 sessions) | **Continue brief + excerpts (16K)** | **36 / 48** | **15 / 24 (63%)** | **0** | [report](docs/benchmarks/continue-handoff-2026-11-25.md) |
+
+*\*That single wrong answer in Brutal Held-out Round 2 was `pytest .` showing as `running` because Codex returned the result in a delayed `wait(cell_id)` event—the exact failure mode that motivated `AsyncResultLinker` (`5/6` frozen captures contained async poll results).*
+
+### 3. Why We Deleted the Local LLM Extractor
+
+Before switching to deterministic retrieval, we evaluated local LLM semantic extraction (`ollama/qwen2.5:7b`, 120s/chunk) on 3 archived sessions ([negative result report](docs/benchmarks/llm-extractor-negative-result-2026-10-16.md)):
+
+| Approach | Runtime (3 Sessions) | Timeouts | Novel Facts Added | Receiving-Agent Gain |
+|---|---:|---:|---:|---:|
+| Local LLM extraction (`qwen2.5:7b`) | **27.17 min** (333–654s each) | 9 / 18 calls | **0** | 0 (3/22 → 3/22) |
+| **Deterministic retrieval + check linking** | **80–195 ms** per session | **0** | **Exact SHA-256 spans** | **~2× vs raw 8K tail** |
+
+---
+
+## 3-Command Quickstart
+
+Requires **Python 3.12+ only** (no Node.js, Docker, Swift, or LLM API keys needed for CLI, MCP, or benchmarks):
+
+```bash
+git clone https://github.com/Darshan174/DaemonState.git daemonstate && cd daemonstate
+python3 -m venv .venv && .venv/bin/pip install -q -e ".[dev]"
+.venv/bin/daemonstate prepare "audit async check linking" --repo . --file-output-only --budget 2000
+```
+
+Verify the 248 core async-linking, check-identity, check-outcomes, timeline, retrieval, and MCP tests in ~10 seconds:
+
+```bash
+.venv/bin/pytest \
+  tests/test_session_async_results.py \
+  tests/test_check_identity.py \
+  tests/test_check_outcomes.py \
+  tests/test_session_timeline.py \
+  tests/test_session_check_state.py \
+  tests/test_session_retrieval_selection.py \
+  tests/test_session_context_background.py \
+  tests/test_mcp.py -q
+```
+
+---
+
+## Connect via MCP (Claude Code / Codex / Cursor)
+
+Initialize the local SQLite database and register a workspace for your repo in one command:
+
+```bash
+.venv/bin/daemonstate init --repo .
+```
+
+Then add the stdio MCP server to your coding agent config (see [`examples/mcp/`](examples/mcp/)):
+
+```json
+{
+  "mcpServers": {
+    "daemonstate": {
+      "command": "/absolute/path/to/daemonstate/.venv/bin/daemonstate",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Key MCP tools: `get_session_context`, `resume_task`, `prepare_task`, `query_context`, `record_agent_run_start`, `record_agent_event`, `record_decision`, `record_blocker`, `record_patch_summary`, `record_agent_run_finish`. **Security boundary:** no MCP tool edits files, runs shell commands, or pushes commits.
+
+---
+
+<details>
+<summary>Optional: Full Dashboard &amp; Docker Self-Hosting</summary>
+
+- **Bare-metal dashboard + API** (requires Node.js 20.19+ on 20.x, 22.13+ on 22.x, or 24+):
+  ```bash
+  bash scripts/doctor.sh --bare-metal
+  bash scripts/setup.sh
+  bash scripts/start.sh
+  ```
+  Opens directly at `http://localhost:8000/app`.
+- **Docker + PostgreSQL/pgvector** (loopback-only personal profile; not a production hardening guide — see [Self-hosting](docs/self-hosting.md)):
+  ```bash
+  bash scripts/self-host.sh
+  ```
+- **Demo data:** `curl -X POST http://localhost:8000/api/seed-demo -H 'content-type: application/json' -d '{}'` ([Demo walkthrough](docs/demo.md)).
+
+</details>
+
+## Contributing & License
+
+Contributions, bug reports, and new failure-mode benchmarks are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+Licensed under the [MIT License](LICENSE).

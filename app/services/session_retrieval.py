@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import re
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,14 +20,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import SessionEvent, SourceDocument, WorkCheckpoint
 from app.services.access import AccessScope, source_access_predicate
 from app.services.checkpoints import _redacted_historical_text
+from app.services.check_identity import covers_check, parse_check_command
+from app.services.check_outcomes import verification_outcome
 from app.services.evidence import score_prompt_injection_risk
 from app.services.redaction import is_sensitive_key
 from app.services.session_events import event_payload, session_event_integrity_valid
+from app.services.session_async_results import AsyncResultLinker
 from app.services.session_scope import normalize_session_key, session_provider_values
 from app.services.session_summary import extract_user_authored_request, is_session_instruction_noise
+from app.services.session_timeline import SessionTimeline, authored_request
 
 
-RETRIEVAL_VERSION = "session_retrieval.v3"
+RETRIEVAL_VERSION = "session_retrieval.v4"
 DEFAULT_CONTEXT_TOKEN_BUDGET = 4_000
 _MAX_EVENTS = 5_000
 _MAX_SPAN_CHARS = 1_600
@@ -233,6 +237,98 @@ def _has_structured_secret(text: str) -> bool:
     return False
 
 
+def normalize_check_command(command: str, cwd: str | None = None) -> tuple[str, str]:
+    identity = parse_check_command(command, cwd)
+    return identity.command, identity.cwd
+
+
+def _command_record(event: SessionEvent, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    command = _redacted_historical_text(payload.get("command")).strip()
+    if event.event_type not in {"command_result", "tool_result"} or event.role in {"system", "developer"} or not command:
+        return None
+    identity = parse_check_command(
+        command, _redacted_historical_text(payload.get("cwd") or payload.get("workdir")),
+    )
+    status, exit_code = verification_outcome(
+        payload, str(payload.get("async_result_output") or event.content or ""), family=identity.family, piped=identity.piped,
+    )
+    return {
+        "command_key": identity.key,
+        "command": command, "normalized_command": identity.command, "cwd": identity.cwd,
+        "display_command": identity.display, "check_family": identity.family,
+        "targets": list(identity.targets), "selection_flags": list(identity.selection_flags),
+        "environment": list(identity.environment), "piped": identity.piped,
+        "status": status, "exit_code": exit_code,
+        "source_event_id": str(event.id), "source_document_id": str(event.source_document_id),
+        "source_event_sha256": event.content_sha256,
+        "source_sequence_number": event.sequence_number,
+        "occurred_at": event.occurred_at.isoformat() if event.occurred_at else None,
+        "verification_check": identity.verification,
+        **({"async_link_status": payload["async_link_status"]} if payload.get("async_link_status") else {}),
+        **({"async_link": payload["async_link"]} if payload.get("async_link") else {}),
+    }
+
+
+def latest_command_state_view(context: Mapping[str, Any]) -> dict[str, Any]:
+    """At most eight check rows, including all headers, within 10% of budget."""
+    budget = int(context.get("token_budget") or DEFAULT_CONTEXT_TOKEN_BUDGET)
+    max_chars = max(0, budget // 10) * 4
+    records = sorted(
+        (item for item in context.get("latest_commands") or []
+         if item.get("pinned") and item.get("capture_state") != "superseded"
+         and item.get("verification_check", parse_check_command(item["normalized_command"], item.get("cwd")).verification)),
+        key=lambda item: (
+            item["status"] == "passed", -int(item.get("source_sequence_number") or 0),
+            item["source_event_id"],
+        ),
+    )
+    if not records:
+        return {"content": "", "row_count": 0, "estimated_tokens": 0, "token_budget": max_chars // 4, "omitted_count": 0}
+    header = (
+        "## Latest checks at capture\n\n"
+        "Historical check outcomes; not present-day verification.\n\n"
+        "| Result | Check | Event |\n| --- | --- | --- |\n"
+    )
+    multiple_directories = len({item.get("cwd") for item in records}) > 1
+    rows = []
+
+    def render():
+        if not rows:
+            return ""
+        omitted = len(records) - len(rows)
+        note = f"\n{omitted} more check states remain in detailed records.\n" if omitted else ""
+        return header + "".join(rows) + note
+
+    for item in records:
+        if len(rows) >= 8:
+            break
+        command = str(item.get("display_command") or item["normalized_command"])
+        command = " ".join(command.split()).replace("`", "'").replace("|", r"\|")
+        if multiple_directories:
+            cwd = " ".join(str(item.get("cwd") or "not recorded").split()).replace("`", "'").replace("|", r"\|")
+            command += f" (cwd: {cwd})"
+        reference = str(item.get("source_sequence_number") or item["source_event_id"][:8])
+        status = "no result recorded" if item["status"] == "running" else item["status"]
+        rows.append(f"| {status} | `{command}` | {reference} |\n")
+        # Include the two joining newlines used by the full context renderer.
+        if len(render().rstrip()) + 2 > max_chars:
+            rows.pop()
+    content = render()
+    if not content:
+        note = "Latest check states do not fit this text budget; see detailed records.\n"
+        content = note if len(note.rstrip()) + 2 <= max_chars else ""
+    rendered_chars = len(content.rstrip()) + 2 if content else 0
+    return {
+        "content": content, "row_count": len(rows),
+        "estimated_tokens": (rendered_chars + 3) // 4, "token_budget": max_chars // 4,
+        "omitted_count": len(records) - len(rows),
+    }
+
+
+def render_latest_command_state(context: Mapping[str, Any]) -> str:
+    return latest_command_state_view(context)["content"]
+
+
 async def load_session_retrieval_context(
     session: AsyncSession, checkpoint: WorkCheckpoint, *,
     boundary_sequence: int, access_scope: AccessScope,
@@ -241,27 +337,59 @@ async def load_session_retrieval_context(
     provider, session_id = normalize_session_key(checkpoint.provider, checkpoint.session_id) or (
         checkpoint.provider, checkpoint.session_id,
     )
-    events = list(await session.scalars(
+    stream = await session.stream_scalars(
         select(SessionEvent).join(SourceDocument, SourceDocument.id == SessionEvent.source_document_id)
         .where(
             SessionEvent.workspace_id == checkpoint.workspace_id,
             SessionEvent.provider.in_(session_provider_values(provider)),
             SessionEvent.session_id == session_id,
             SessionEvent.sequence_number <= boundary_sequence,
-            SessionEvent.event_type.in_(("user_request", "runtime_instruction", "assistant_update", "command_result", "tool_result")),
+            SessionEvent.event_type.in_(("user_request", "runtime_instruction", "assistant_update", "command_result", "tool_result", "command_call", "tool_call")),
             source_access_predicate(access_scope, workspace_id=checkpoint.workspace_id),
-        ).order_by(SessionEvent.sequence_number.desc(), SessionEvent.id.desc()).limit(_MAX_EVENTS + 1)
-    ))
-    bounded = len(events) > _MAX_EVENTS
+        ).order_by(SessionEvent.sequence_number, SessionEvent.id).execution_options(yield_per=256)
+    )
+    recent = deque(maxlen=_MAX_EVENTS)
+    eligible_count = scanned_count = 0
+    linker = AsyncResultLinker()
+    timeline = SessionTimeline()
     spans = []
     invalid = 0
     sensitive = 0
     instruction_like = 0
-    for event in events[:_MAX_EVENTS]:
+    unattributed_commands = 0
+    command_runs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    async for event in stream:
+        scanned_count += 1
+        slot = None
+        if event.event_type not in {"command_call", "tool_call"}:
+            eligible_count += 1
+            slot = [event, None, None]
+            recent.append(slot)
         if not session_event_integrity_valid(event):
             invalid += 1
             continue
-        payload = event_payload(event)
+        payload = linker.observe(event, event_payload(event))
+        request = authored_request(event)
+        if request:
+            portable = "\n".join(part for _, part in _portable_ranges(request)).strip()
+            if portable:
+                timeline.request(event, portable)
+        elif event.event_type == "assistant_update" and event.role == "assistant":
+            text = "\n".join(part for _, part in _portable_ranges(event.content or ""))
+            if _redacted_historical_text(text) == text and score_prompt_injection_risk(text) < _INJECTION_RISK_LIMIT:
+                timeline.assistant(event, text)
+        record = _command_record(event, payload)
+        payload.pop("async_result_output", None)
+        if record is not None:
+            command_runs[record["command_key"]].append(record)
+            timeline.check(event, record)
+        elif event.event_type == "command_result" and event.role not in {"system", "developer"} and payload.get("async_link_status") != "already_complete":
+            unattributed_commands += 1
+        if slot is not None:
+            slot[1:] = [payload, record]
+    for event, payload, record in reversed(recent):
+        if payload is None:
+            continue
         command = _redacted_historical_text(payload.get("command"))
         is_tool = event.event_type in {"tool_result", "command_result"}
         if is_tool and _has_structured_secret(event.content or ""):
@@ -317,10 +445,58 @@ async def load_session_retrieval_context(
                             or not _READ_COMMAND.search(command)
                         )
                     ),
+                    **({"command_key": record["command_key"], "command_status": record["status"]}
+                       if record is not None else {}),
+                    **({"async_link": record["async_link"]} if record is not None and record.get("async_link") else {}),
                 })
+    latest_commands = []
+    latest_by_key = {}
+    for key, runs in command_runs.items():
+        runs.sort(key=lambda run: (run["source_sequence_number"], run["source_event_id"]), reverse=True)
+        latest = dict(runs[0])
+        latest["capture_state"] = "latest_at_capture"
+        latest["superseded_event_ids"] = [run["source_event_id"] for run in runs[1:]]
+        latest["historical_results"] = [
+            {field: run[field] for field in (
+                "source_event_id", "source_document_id", "source_event_sha256", "source_sequence_number",
+                "occurred_at", "status", "exit_code", "piped",
+            )}
+            for run in runs
+        ] if latest["verification_check"] else []
+        latest["pinned"] = latest["verification_check"]
+        latest_by_key[key] = latest
+        latest_commands.append(latest)
+    passing_checks = sorted(
+        ((run, parse_check_command(run["normalized_command"], run["cwd"]))
+         for runs in command_runs.values() for run in runs
+         if run["verification_check"] and run["status"] == "passed" and run["check_family"] == "pytest"),
+        key=lambda pair: (pair[0]["source_sequence_number"], pair[0]["source_event_id"]), reverse=True,
+    )
+    for latest in latest_commands:
+        if not latest["verification_check"] or latest["status"] != "failed" or latest["check_family"] != "pytest":
+            continue
+        identity = parse_check_command(latest["normalized_command"], latest["cwd"])
+        covering = next((run for run, later_identity in passing_checks
+                         if run["source_sequence_number"] > latest["source_sequence_number"]
+                         and covers_check(later_identity, identity)), None)
+        if covering is not None:
+            latest.update(capture_state="superseded", pinned=False, coverage_result=dict(covering))
+    for span in spans:
+        latest = latest_by_key.get(span.get("command_key"))
+        if latest is not None:
+            result = latest.get("coverage_result") or latest
+            span["command_state"] = (
+                "latest_at_capture" if span["source_event_id"] == result["source_event_id"] else "superseded"
+            )
+            span["latest_result_event_id"] = result["source_event_id"]
+            span["latest_result_status"] = result["status"]
+            span["superseded_by_covering_run"] = "coverage_result" in latest
     limitations = []
-    if bounded:
-        limitations.append(f"Retrieval reviewed only the most recent {_MAX_EVENTS} eligible events within this capture.")
+    if eligible_count > _MAX_EVENTS:
+        limitations.append(
+            f"Exact-excerpt selection uses the most recent {_MAX_EVENTS} eligible events; "
+            "the timeline and result links scan the complete accessible capture."
+        )
     if invalid:
         limitations.append(f"{invalid} events failed stored-content integrity checks and were omitted.")
     if sensitive:
@@ -329,11 +505,24 @@ async def load_session_retrieval_context(
         limitations.append(
             f"{instruction_like} tool-output excerpts containing instruction-like text were omitted."
         )
+    if unattributed_commands:
+        limitations.append(
+            f"{unattributed_commands} command results have no captured command identity; "
+            "their outcomes cannot update a named check's latest state."
+        )
     return {
         "schema_version": RETRIEVAL_VERSION, "boundary_sequence_number": boundary_sequence,
-        "reviewed_event_count": min(len(events), _MAX_EVENTS), "invalid_event_count": invalid,
+        "reviewed_event_count": min(eligible_count, _MAX_EVENTS), "invalid_event_count": invalid,
+        "scanned_event_count": scanned_count,
+        "async_linked_result_count": linker.linked_results,
+        "async_unlinked_result_count": linker.unlinked_results,
+        "async_ambiguous_origin_count": linker.ambiguous_origins,
+        "async_ignored_completed_poll_count": linker.ignored_completed_polls,
         "sensitive_field_count": sensitive, "instruction_like_tool_excerpt_count": instruction_like,
+        "unattributed_command_result_count": unattributed_commands,
         "candidate_count": len(spans), "spans": spans, "limitations": limitations,
+        "latest_commands": sorted(latest_commands, key=lambda item: (item["source_sequence_number"], item["source_event_id"])),
+        "timeline": timeline.context(),
     }
 
 
@@ -346,6 +535,16 @@ def render_retrieval_span(span: Mapping[str, Any]) -> str:
     if span.get("command"):
         # Keep the full command in metadata; bound only its display label.
         lines.append("Command: " + str(span["command"])[:240].replace("\n", " "))
+    if span.get("command_state") == "superseded":
+        kind = "a later covering run" if span.get("superseded_by_covering_run") else "latest at capture"
+        status = "no result recorded" if span["latest_result_status"] == "running" else span["latest_result_status"]
+        lines.append(
+            f"Superseded result: {kind}: {status} "
+            f"at event `{span['latest_result_event_id']}`."
+        )
+    elif span.get("command_state") == "latest_at_capture":
+        status = "no result recorded" if span["command_status"] == "running" else span["command_status"]
+        lines.append(f"Latest result at capture: {status}.")
     lines.extend(["", *(f"> {line}" if line else ">" for line in span["statement"].splitlines())])
     return "\n".join(lines)
 
@@ -595,4 +794,12 @@ def select_retrieval_context(
     result["superseded_count"] = superseded
     result["omitted_candidate_count"] = context.get("candidate_count", 0) - result["selected_count"]
     result["selection"] = "pinned_user_intent+recency_reserve+rrf(recency,salience,entity,lexical)"
+    visible_commands = {span.get("command_key") for span in result["spans"]}
+    result["latest_commands"] = [
+        item for item in context.get("latest_commands") or []
+        if item.get("verification_check") or item.get("pinned") or item["command_key"] in visible_commands
+    ]
+    result["latest_state_table"] = {
+        key: value for key, value in latest_command_state_view(result).items() if key != "content"
+    }
     return result

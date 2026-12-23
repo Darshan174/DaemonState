@@ -3,8 +3,6 @@ import react from "@vitejs/plugin-react";
 import fs from "fs";
 import path from "path";
 
-import { cloudflare } from "@cloudflare/vite-plugin";
-
 function legalArtifacts() {
   const sourceDirectory = process.env.DAEMONSTATE_LEGAL_DIR
     ? path.resolve(process.env.DAEMONSTATE_LEGAL_DIR)
@@ -46,12 +44,18 @@ function legalArtifacts() {
   };
 }
 
-export default defineConfig(({ mode }) => ({
-  plugins: [
-    react(),
-    legalArtifacts(),
-    ...(mode === "test" ? [] : [cloudflare()]),
-  ],
+export default defineConfig(async ({ mode }) => {
+  const extraPlugins = [];
+  if (mode !== "test") {
+    const { cloudflare } = await import("@cloudflare/vite-plugin");
+    extraPlugins.push(cloudflare());
+  }
+  return {
+    plugins: [
+      react(),
+      legalArtifacts(),
+      ...extraPlugins,
+    ],
   resolve: {
     alias: {
       "@assets": path.resolve(__dirname, "src/assets"),
@@ -76,4 +80,5 @@ export default defineConfig(({ mode }) => ({
       },
     },
   },
-}));
+};
+});

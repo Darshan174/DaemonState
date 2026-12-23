@@ -99,6 +99,26 @@ it("limits the default waitlist to the public site while allowing an explicit ov
   expect(waitlistOnly({ MODE: "production" }, "app.daemonstate.com")).toBe(false);
 });
 
+it("redirects the root route directly into the workspace app", async () => {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <WorkspaceProvider>
+          <MemoryRouter initialEntries={["/"]}>
+            <App />
+          </MemoryRouter>
+        </WorkspaceProvider>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByRole("heading", { name: "Now page" }))
+    .toBeInTheDocument();
+});
+
 it("exposes the public permissions and terms route", async () => {
   render(
     <MemoryRouter initialEntries={["/permissions-terms"]}>

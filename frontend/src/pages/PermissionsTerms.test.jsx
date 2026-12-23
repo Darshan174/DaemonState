@@ -6,7 +6,7 @@ import PermissionsTerms from "./PermissionsTerms";
 
 
 describe("PermissionsTerms", () => {
-  it("separates proprietary product terms from the public toolkit license", () => {
+  it("documents the MIT open-source license and links to repository legal files", () => {
     render(
       <MemoryRouter>
         <PermissionsTerms />
@@ -16,28 +16,15 @@ describe("PermissionsTerms", () => {
     expect(screen.getByRole("heading", { name: "Permissions & terms" }))
       .toBeInTheDocument();
     expect(screen.getByText(/plain-language guide/i)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Read toolkit license/i }))
+    expect(screen.getByRole("link", { name: /Read MIT license/i }))
       .toHaveAttribute(
         "href",
         "https://github.com/Darshan174/DaemonState/blob/main/LICENSE",
       );
-    expect(screen.getByRole("link", { name: /View public toolkit/i }))
+    expect(screen.getByRole("link", { name: /View GitHub repository/i }))
       .toHaveAttribute("href", "https://github.com/Darshan174/DaemonState");
-
-    expect(screen.getByText(/DaemonState is proprietary software/i))
+    expect(screen.getByRole("heading", { name: "What the MIT License permits" }))
       .toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "The terms follow what you receive" }))
-      .toBeInTheDocument();
-    expect(screen.getByText(/Only the public integration and demonstration toolkit/i))
-      .toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "What SUL-1.0 permits" }))
-      .toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Commercial toolkit uses need permission" }))
-      .toBeInTheDocument();
-    expect(screen.getByText(/grants are not retroactively revoked/i))
-      .toBeInTheDocument();
-    expect(screen.queryByText(/DaemonState 0\.3\.0 and later/i))
-      .not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "privacy notice" }))
       .toHaveAttribute("href", "/privacy");
   });

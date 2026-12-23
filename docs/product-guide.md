@@ -89,10 +89,36 @@ progress, decisions, failed attempts, relevant files, observations, and open
 questions at an immutable session boundary. It does not authorize continued work.
 
 The public `session_background.v1` artifact uses the
-`session_context_background.v7` renderer. It identifies the session event time and
+`session_context_background.v8` renderer. It identifies the session event time and
 labels older snapshots, unresolved objectives, and unavailable evidence. These
 limitations do not prevent copying the available text. A copied attachment
 reference does not mean the attachment bytes were delivered to the receiving app.
+
+Checks are grouped by normalized command and working directory. Output-only
+pipelines and pytest display flags do not split reruns, while targets and test
+filters remain distinct. Parsed test/lint summaries override wrapper exit codes;
+a pipeline without a recognizable summary remains unknown. A later passing
+pytest file, directory, or suite can supersede a covered earlier failure.
+Only verification checks enter the latest-state table. It shows at most 8 rows,
+prioritizes failing or unknown checks, preserves targets, and uses short event
+references. The entire section stays within 10% of the token budget; additional
+check states and full source bindings remain in detailed records.
+Delayed `wait`, `write_stdin`, and `BashOutput` results are linked through their
+recorded call inputs and cell/process identifiers. Missing or ambiguous links
+cannot establish success; an unfinished run is shown as "no result recorded".
+The overview, including the compact
+latest-state table, targets at most half the token budget; older optional claims
+move out of the overview while open requirements and latest outcomes remain.
+Complete claims stay in the detailed export. If protected content itself cannot
+fit, token accounting reports the overflow rather than silently dropping it.
+
+A deterministic Session timeline indexes every retained user request across the
+accessible capture, including requests outside the recent-excerpt window. Adjacent
+re-pastes can merge without losing their source references. Each entry shows its
+sequence and a short request preview, followed by at most one captured check or
+assistant report from that interval. The timeline targets 25% of the total budget
+by shortening previews, not dropping entries. Explicit constraint wording is
+preserved, with repeated wording shown once; complete requests remain in details.
 
 Repository snapshots saved with a checkpoint and later repository inspections are
 shown separately, with their own observation times. Checkpoint creation can occur

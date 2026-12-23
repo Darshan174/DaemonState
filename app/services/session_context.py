@@ -20,15 +20,18 @@ from app.services.context_quality_policies import evaluate_context_candidate
 from app.services.context_export import build_session_context_details
 from app.services.session_retrieval import (
     DEFAULT_CONTEXT_TOKEN_BUDGET,
+    normalize_check_command,
+    render_latest_command_state,
     render_retrieval_context,
     select_retrieval_context,
 )
+from app.services.session_timeline import render_user_constraints, session_timeline_view
 
 
 SESSION_BACKGROUND_SCHEMA_VERSION = "session_background.v1"
 SESSION_CONTEXT_SEMANTIC_SCHEMA_VERSION = "session_context.v3"
-SESSION_CONTEXT_COMPILER_VERSION = "session_context_compiler.v8"
-SESSION_CONTEXT_RENDERER_VERSION = "session_context_background.v7"
+SESSION_CONTEXT_COMPILER_VERSION = "session_context_compiler.v9"
+SESSION_CONTEXT_RENDERER_VERSION = "session_context_background.v8"
 LEGACY_SESSION_HANDOFF_SCHEMA_VERSION = "session_handoff.v1"
 _SESSION_PROGRESS_RENDER_LIMIT = 8
 _SESSION_VERIFICATION_RENDER_LIMIT = 6
@@ -36,6 +39,144 @@ _SESSION_REPEATED_STATE_RENDER_LIMITS = {
     "progress": _SESSION_PROGRESS_RENDER_LIMIT,
     "verification_observation": _SESSION_VERIFICATION_RENDER_LIMIT,
 }
+
+
+def _link_command_history(contract, retrieval_context):
+    latest_by_identity = {
+        (item["normalized_command"], item["cwd"]): item
+        for item in (retrieval_context or {}).get("latest_commands") or []
+    }
+    linked = dict(contract)
+    for group in ("verification", "failed_attempts", "useful_commands"):
+        linked[group] = []
+        for original in contract.get(group) or []:
+            item = dict(original)
+            payload = item.get("payload") or item
+            latest = latest_by_identity.get(normalize_check_command(
+                str(payload.get("command") or ""), payload.get("cwd"),
+            ))
+            if latest is not None:
+                source_ids = {str(value.get("session_event_id")) for value in item.get("evidence") or []}
+                observed = str(item.get("observed_at") or "").replace(" ", "T").removesuffix("Z").removesuffix("+00:00")
+                matches = [run for run in latest.get("historical_results") or [] if (
+                    run["source_event_id"] in source_ids
+                    or observed and observed == str(run.get("occurred_at") or "").replace(" ", "T").removesuffix("Z").removesuffix("+00:00")
+                )]
+                if group == "verification" and len(matches) == 1:
+                    run = matches[0]
+                    item["status"] = run["status"]
+                    item["passed"] = True if run["status"] == "passed" else False if run["status"] == "failed" else None
+                    if run.get("piped") or run["status"] in {"unknown", "running"} or (run["status"] == "failed" and run.get("exit_code") == 0):
+                        item["reported_exit_code"] = item.get("exit_code")
+                        item["exit_code"] = None
+                effective = latest.get("coverage_result") or latest
+                latest_time = str(effective.get("occurred_at") or "").replace(" ", "T").removesuffix("Z").removesuffix("+00:00")
+                is_latest = effective["source_event_id"] in source_ids
+                superseded = bool(source_ids.intersection(latest.get("superseded_event_ids") or []))
+                superseded = superseded or bool(observed and latest_time and observed < latest_time)
+                superseded = superseded or latest.get("capture_state") == "superseded"
+                status = "failed" if group == "failed_attempts" else item.get("status")
+                superseded = superseded or bool(status and status != effective["status"])
+                item.update(
+                    capture_state="latest_at_capture" if is_latest else "superseded" if superseded else "historical",
+                    latest_result_event_id=effective["source_event_id"], latest_result_status=effective["status"],
+                )
+            linked[group].append(item)
+    return linked
+
+
+def _command_history_annotations(claims, contract):
+    """Keep old evidence, but attach the later outcome to every matched report."""
+    verification = {str(item.get("id")): item for item in contract.get("verification") or []}
+    failures = {_line(item.get("statement"), None): item for item in contract.get("failed_attempts") or []}
+    result = []
+    for claim in claims:
+        item = None
+        if claim.kind == "verification_observation":
+            item = next((verification[ref] for ref in claim.evidence_refs if ref in verification), None)
+        elif claim.kind == "failed_attempt":
+            item = failures.get(_line(claim.statement, None))
+        if item is None:
+            result.append(claim)
+            continue
+        event_id = item.get("latest_result_event_id")
+        if not event_id:
+            result.append(claim)
+            continue
+        label = "Historical result; superseded at capture" if item["capture_state"] == "superseded" else "Latest recorded result at capture"
+        status = "no result recorded" if item["latest_result_status"] == "running" else item["latest_result_status"]
+        result.append(claim.model_copy(update={
+            "statement": (
+                f"[{label}: {status}; latest event {event_id}]. "
+                f"{claim.statement}"
+            ),
+            "evidence_refs": tuple(dict.fromkeys([*claim.evidence_refs, event_id])),
+        }))
+    return tuple(result)
+
+
+def _budget_session_overview(claims, *, contract, snapshot, retrieval_context, token_budget):
+    """Trim older optional claims; keep user requirements and latest outcomes.
+
+    The complete claim manifest and portable detail remain lossless. This is a
+    display selection, not evidence deletion or a new claim authority.
+    """
+    selected = list(claims)
+    latest_only = {
+        "latest_commands": (retrieval_context or {}).get("latest_commands") or [],
+        "timeline": (retrieval_context or {}).get("timeline") or {},
+        "token_budget": token_budget,
+    }
+    latest_text = render_latest_command_state(latest_only).rstrip()
+    latest_chars = len(latest_text) + 2 if latest_text else 0
+    # The latest-state table is part of this half-budget overview. Protect it
+    # while trimming older optional claims, leaving the other half for excerpts.
+    timeline_view = session_timeline_view(retrieval_context or {}, token_budget)
+    timeline_chars = len(timeline_view["content"].rstrip()) + 2 if timeline_view["content"] else 0
+    target_chars = min(token_budget * 2, max(0, token_budget * 3 - timeline_chars))
+    positions = {}
+    for key in ("implementation_summary", "decisions", "failed_attempts", "blockers", "open_items", "discoveries"):
+        for index, item in enumerate(contract.get(key) or []):
+            positions[_line(item.get("statement"), None)] = index
+    priorities = {
+        "relevant_file": 0, "discovery": 1, "referenced_assistant_turn": 1,
+        "referenced_user_turn": 2, "progress": 2, "failed_attempt": 3,
+        "verification_observation": 3, "decision": 4, "repository_state": 5,
+        "known_unknown": 6, "blocker": 7, "open_item": 7,
+    }
+    removable = sorted(
+        (claim for claim in claims if claim.selection.value == "included"
+         and claim.kind not in {"open_requirement", "user_constraint", "prior_user_objective"}),
+        key=lambda claim: (
+            priorities.get(claim.kind, 4),
+            _repeated_state_source_rank(claim, contract=contract, fallback_index=positions.get(_line(_claim_source_statement(claim), None), 0))[1:3],
+            claim.stable_id,
+        ),
+    )
+    omitted = 0
+
+    def render():
+        return render_background_session_context(
+            claims=selected, contract=contract,
+            snapshot={**snapshot, "overview_omitted_claim_count": omitted},
+            retrieval_context=latest_only, compact=True, include_timeline=False,
+        )
+
+    content = render()
+    for claim in removable:
+        if len(content) <= target_chars:
+            break
+        selected.remove(claim)
+        omitted += 1
+        content = render()
+    return selected, content, {
+        "target_tokens": (target_chars + 3) // 4,
+        "estimated_tokens": (len(content) + 3) // 4,
+        "latest_state_reserved_tokens": (latest_chars + 3) // 4,
+        "omitted_claim_count": omitted,
+        "within_target": len(content) <= target_chars,
+        "protected_content_exceeds_target": len(content) > target_chars,
+    }
 
 
 def _line(value: Any, limit: int | None = 700) -> str:
@@ -100,6 +241,13 @@ _CONTRACT_ORDER_KEYS = {
 }
 
 
+def _claim_source_statement(claim: Any) -> str:
+    statement = str(claim.statement)
+    if statement.startswith(("[Historical result; superseded at capture:", "[Latest recorded result at capture:")):
+        return statement.partition("]. ")[2] or statement
+    return statement
+
+
 def _in_source_order(claims: Iterable[Any], contract: Mapping[str, Any]) -> list[Any]:
     """Claim manifests are sorted by hashed id; readers need the session's order."""
 
@@ -112,7 +260,7 @@ def _in_source_order(claims: Iterable[Any], contract: Mapping[str, Any]) -> list
     return sorted(
         claims,
         key=lambda claim: (
-            positions.get((claim.kind, " ".join(str(claim.statement).split()).casefold()), 1 << 30),
+            positions.get((claim.kind, " ".join(_claim_source_statement(claim).split()).casefold()), 1 << 30),
             claim.stable_id,
         ),
     )
@@ -308,6 +456,7 @@ def render_background_session_context(
     snapshot: Mapping[str, Any] | None = None,
     retrieval_context: Mapping[str, Any] | None = None,
     compact: bool = False,
+    include_timeline: bool = True,
 ) -> str:
     """Render historical working memory without creating future authority.
 
@@ -391,6 +540,11 @@ def render_background_session_context(
                 f"- [limited history] {omitted_source_events} earlier source events "
                 "are omitted from this context; it includes the most recent captured history."
             )
+        if snapshot.get("overview_omitted_claim_count"):
+            lines.append(
+                f"- [overview budget] {snapshot['overview_omitted_claim_count']} older or lower-priority "
+                "claims are omitted from this overview; complete records remain in the detailed export."
+            )
         if (
             boundary.get("has_newer_events") is True
             or (snapshot.get("currentness") or {}).get("state") == "superseded"
@@ -401,6 +555,9 @@ def render_background_session_context(
                 "repository observations have their own timestamps."
             )
         lines.append("")
+    timeline_text = session_timeline_view(retrieval_context or {})["content"]
+    if timeline_text and include_timeline:
+        lines.extend([timeline_text.rstrip(), ""])
     lines.extend(["## Prior user objective", ""])
     if objective is None:
         lines.append("> [unresolved] No unambiguous prior user objective was recovered.")
@@ -464,6 +621,10 @@ def render_background_session_context(
             None,
         )
         lines.append(f"- [unresolved required {kind} dependency] {reason}")
+
+    latest_state = render_latest_command_state(retrieval_context or {})
+    if latest_state:
+        lines.extend(["", latest_state.rstrip()])
 
     lines.extend(["", "## Verified state", ""])
     lines.append(
@@ -606,6 +767,12 @@ def render_background_session_context(
     if uncertainty_lines:
         lines.extend(["", "## Uncertainties", "", *uncertainty_lines])
 
+    constraints_text = render_user_constraints(
+        retrieval_context or {}, visible_text="\n".join([*lines, timeline_text]),
+    )
+    if constraints_text:
+        lines.extend(["", constraints_text.rstrip()])
+
     if retrieval_context:
         included_ids = {claim.stable_id for claim in by_section["retrieved_evidence"]}
         rendered_retrieval = render_retrieval_context({
@@ -690,18 +857,33 @@ def build_session_context_artifact(
         }
     checkpoint_id = str(base["checkpoint_id"])
     boundary_event_id = str((base.get("boundary") or {}).get("event_id") or "") or None
+    contract = _link_command_history(contract, retrieval_context)
     claims = session_context_claims(
         contract,
         checkpoint_id=checkpoint_id,
         boundary_event_id=boundary_event_id,
     )
+    claims = _command_history_annotations(claims, contract)
     content = render_background_session_context(claims=claims, contract=contract, snapshot=base)
+    overview_accounting = None
+    compact_content = content
     if retrieval_context is not None:
         if token_budget is None:
             token_budget = DEFAULT_CONTEXT_TOKEN_BUDGET
         # Budget against the compact overview that will actually precede the excerpts.
+        overview_claims, compact_content, overview_accounting = _budget_session_overview(
+            claims, contract=contract, snapshot=base,
+            retrieval_context=retrieval_context, token_budget=token_budget,
+        )
+        # Timeline entries are mandatory history, not ranked candidates. Reserve
+        # their actual rendered space before admitting optional excerpts.
         compact_content = render_background_session_context(
-            claims=claims, contract=contract, snapshot=base, compact=True,
+            claims=overview_claims, contract=contract,
+            snapshot={**base, "overview_omitted_claim_count": overview_accounting["omitted_claim_count"]},
+            retrieval_context={
+                "latest_commands": retrieval_context.get("latest_commands") or [],
+                "timeline": retrieval_context.get("timeline") or {}, "token_budget": token_budget,
+            }, compact=True,
         )
         retrieval_context = select_retrieval_context(
             retrieval_context, baseline=compact_content, token_budget=token_budget,
@@ -710,8 +892,11 @@ def build_session_context_artifact(
             contract, checkpoint_id=checkpoint_id, boundary_event_id=boundary_event_id,
             retrieval_context=retrieval_context,
         )
+        claims = _command_history_annotations(claims, contract)
+        overview_ids = {claim.stable_id for claim in overview_claims}
         content = render_background_session_context(
-            claims=claims, contract=contract, snapshot=base,
+            claims=[claim for claim in claims if claim.stable_id in overview_ids or claim.kind == "historical_excerpt"],
+            contract=contract, snapshot={**base, "overview_omitted_claim_count": overview_accounting["omitted_claim_count"]},
             retrieval_context=retrieval_context,
             compact=True,
         )
@@ -724,6 +909,28 @@ def build_session_context_artifact(
         render_variant=ContinuationBriefVariant.COMPACT_V2,
     )
     token_accounting["render_variant"] = SESSION_CONTEXT_RENDERER_VERSION
+    if overview_accounting is not None:
+        token_accounting["overview_budget"] = overview_accounting
+        latest_text = render_latest_command_state(retrieval_context or {}).rstrip()
+        latest_chars = len(latest_text) + 2 if latest_text else 0
+        timeline_view = session_timeline_view(retrieval_context or {}, token_budget)
+        timeline_chars = len(timeline_view["content"].rstrip()) + 2 if timeline_view["content"] else 0
+        token_accounting["timeline_budget"] = {key: value for key, value in timeline_view.items() if key != "content"}
+        normalized_content = " ".join(content.split())
+        token_accounting["timeline_budget"]["all_constraints_rendered"] = all(
+            item["text"] in normalized_content
+            for item in ((retrieval_context or {}).get("timeline") or {}).get("constraints") or []
+        )
+        excerpt_chars = max(0, len(content) - len(compact_content))
+        token_accounting["section_breakdown"] = {
+            name: {"chars": chars, "estimated_tokens": (chars + 3) // 4}
+            for name, chars in (
+                ("overview", len(compact_content) - latest_chars - timeline_chars),
+                ("latest_state", latest_chars),
+                ("timeline", timeline_chars),
+                ("retrieved_excerpts", excerpt_chars),
+            )
+        }
     advisories = []
     if (token_accounting.get("destination_limit") or {}).get("status") == "too_large":
         advisories.append({

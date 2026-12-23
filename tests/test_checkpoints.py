@@ -419,7 +419,7 @@ async def test_session_context_requires_two_compactions_at_the_handoff_api(
     }
     assert public_context["semantic_schema_version"] == "session_context.v3"
     assert public_context["context_role"] == "background_only"
-    assert public_context["render_variant"] == "session_context_background.v7"
+    assert public_context["render_variant"] == "session_context_background.v8"
     assert public_context["readiness"]["status"] == "awaiting_user_instruction"
     assert public_context["operation_capabilities"]["preview"]["allowed"] is True
     assert public_context["operation_capabilities"]["clipboard_copy"]["allowed"] is True
@@ -4714,9 +4714,12 @@ async def test_session_handoff_recovers_zero_goal_from_nearest_bounded_user_turn
     assert "unrelated legacy workflow" not in handoff["current_goal"]["text"]
     # Earlier tasks are legitimate historical context; they cannot replace the
     # resolved objective or become instructions for the receiving agent.
-    old_turn = next(span for span in handoff["retrieval_context"]["spans"]
-                    if "unrelated legacy workflow" in span["statement"])
-    assert old_turn["source_sequence_number"] == 1
+    # The complete timeline covers short requests, so retrieval need not spend
+    # its remaining budget repeating them as separate excerpts.
+    old_turn = handoff["retrieval_context"]["timeline"]["entries"][0]
+    assert old_turn["text"] == "Document the unrelated legacy workflow."
+    assert old_turn["requests"][0]["sequence_number"] == 1
+    assert "- #1: Document the unrelated legacy workflow." in handoff["content"]
 
 
 async def test_session_handoff_copies_text_without_reading_untrusted_image_markup(
