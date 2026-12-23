@@ -295,7 +295,79 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mcp_parser = subparsers.add_parser("mcp", help="Start MCP server.")
     mcp_parser.set_defaults(func=run_mcp)
 
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Initialize the local database and create or reuse a workspace for a repo.",
+    )
+    init_parser.add_argument("--repo", default=".", help="Local repository path")
+    init_parser.add_argument("--name", default=None, help="Optional workspace display name")
+    init_parser.add_argument("--database-url", default=None, help="Optional database URL override")
+    init_parser.add_argument("--json", action="store_true", dest="json_output")
+    init_parser.set_defaults(func=run_init)
+
     return parser
+
+
+def run_init(args: argparse.Namespace) -> int:
+    import asyncio
+
+    try:
+        payload = asyncio.run(_init_local_workspace(args))
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json_output:
+        print(json.dumps(payload, indent=2))
+    else:
+        status = "created" if payload["created"] else "reused"
+        print(f"workspace {status}: {payload['name']} ({payload['slug']})")
+        print(f"workspace_id: {payload['workspace_id']}")
+        print(f"repo_path: {payload['repo_path']}")
+    return 0
+
+
+async def _init_local_workspace(args: argparse.Namespace) -> dict:
+    import re
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.config import settings
+    from app.database import create_database_engine
+    from app.models import Workspace
+
+    repo_path = Path(args.repo).expanduser().resolve()
+    if not repo_path.exists():
+        raise ValueError(f"Repository path does not exist: {repo_path}")
+
+    database_url = args.database_url or settings.database_url
+    await _deploy_database(database_url=database_url)
+
+    name = (args.name or repo_path.name or "workspace").strip()
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "workspace"
+
+    engine = create_database_engine(database_url, application_name="daemonstate-cli-init")
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            existing = await session.scalar(select(Workspace).where(Workspace.slug == slug))
+            if existing is not None:
+                workspace = existing
+                created = False
+            else:
+                workspace = Workspace(name=name, slug=slug, kind="project")
+                session.add(workspace)
+                await session.commit()
+                created = True
+            return {
+                "workspace_id": str(workspace.id),
+                "name": workspace.name,
+                "slug": workspace.slug,
+                "repo_path": str(repo_path),
+                "created": created,
+            }
+    finally:
+        await engine.dispose()
 
 
 def run_ingest(args: argparse.Namespace) -> int:

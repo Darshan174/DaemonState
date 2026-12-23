@@ -104,6 +104,7 @@ temp/
 # Data & Runtime
 # ===========================
 data/
+output/
 *.db
 *.sqlite
 *.sqlite3

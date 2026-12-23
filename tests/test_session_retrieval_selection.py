@@ -21,6 +21,8 @@ from app.services.checkpoints import capture_checkpoint, get_checkpoint
 from app.services.session_events import NormalizedSessionEvent, persist_session_events
 from app.services.session_retrieval import (
     load_session_retrieval_context,
+    normalize_check_command,
+    render_latest_command_state,
     render_retrieval_context,
     select_retrieval_context,
 )
@@ -436,3 +438,107 @@ async def test_large_capture_applies_access_and_boundary_before_event_limit(db_s
     selected = select_retrieval_context(context, baseline="", token_budget=4_000)
     assert selected == select_retrieval_context(context, baseline="", token_budget=4_000)
     assert len(render_retrieval_context(selected)) <= 16_000
+
+
+def test_command_identity_normalizes_launchers_but_preserves_test_scope():
+    expected = normalize_check_command("pytest tests/test_cache.py", "/repo")
+    assert normalize_check_command(".venv/bin/python -m pytest -q tests/test_cache.py", "/repo") == expected
+    assert normalize_check_command("uv run pytest -vv tests/test_cache.py", "/repo") == expected
+    assert normalize_check_command("cd /repo && pytest --quiet tests/test_cache.py") == expected
+    for command, cwd in (
+        ("pytest tests/test_other.py", "/repo"),
+        ("pytest tests/test_cache.py -k ready", "/repo"),
+        ("pytest tests/test_cache.py -k '-q'", "/repo"),
+        ("pytest tests/test_cache.py", "/other"),
+        ("MODE=integration pytest tests/test_cache.py", "/repo"),
+        ("pytest tests/test_cache.py && echo done", "/repo"),
+    ):
+        assert normalize_check_command(command, cwd) != expected
+    assert "-k -q" in normalize_check_command("pytest -q tests/test_cache.py -k '-q'", "/repo")[0]
+
+
+async def _rerun_capture(db_session, *, final_status="passed"):
+    workspace = Workspace(name="Latest check", slug=f"latest-{uuid4().hex}")
+    db_session.add(workspace)
+    await db_session.flush()
+    source = await _source(db_session, workspace, text="Synthetic check reruns")
+    session_id = f"latest-{uuid4()}"
+    events = [
+        NormalizedSessionEvent(provider_event_id="u", sequence_number=1, event_type="user_request",
+                               role="user", content="Fix cache ordering and preserve the public API."),
+        NormalizedSessionEvent(provider_event_id="failed", sequence_number=2, event_type="command_result",
+                               role="tool", content="pytest: 1 failed because cache rows were reordered.",
+                               payload={"command": ".venv/bin/python -m pytest -q tests/test_cache.py", "cwd": "/repo", "exit_code": 1, "passed": False}),
+        NormalizedSessionEvent(provider_event_id="other-target", sequence_number=3, event_type="command_result",
+                               role="tool", content="pytest: test_other still failed.",
+                               payload={"command": "pytest -q tests/test_other.py", "cwd": "/repo", "exit_code": 1}),
+        NormalizedSessionEvent(provider_event_id="other-directory", sequence_number=4, event_type="command_result",
+                               role="tool", content="pytest: cache integration failed in another checkout.",
+                               payload={"command": "pytest tests/test_cache.py", "cwd": "/other", "exit_code": 1}),
+    ]
+    events.extend(NormalizedSessionEvent(
+        provider_event_id=f"noise-{index}", sequence_number=index,
+        event_type="assistant_update", role="assistant",
+        content=f"Decision {index}: worker_{index} failed because parser_{index} changed; preserve handler_{index}.",
+    ) for index in range(5, 90))
+    events.extend([
+        NormalizedSessionEvent(
+            provider_event_id="rerun", sequence_number=90, event_type="command_result", role="tool",
+            content="Diagnostic cache log line.\n" * 800 + "Final check result.",
+            payload={"command": "pytest -vv tests/test_cache.py", "cwd": "/repo", "status": final_status,
+                     "exit_code": 0 if final_status == "passed" else None,
+                     "passed": True if final_status == "passed" else None},
+        ),
+        NormalizedSessionEvent(provider_event_id="c1", sequence_number=100, event_type="compaction_boundary", payload={"window_id": "w2"}),
+        NormalizedSessionEvent(provider_event_id="c2", sequence_number=101, event_type="compaction_boundary", payload={"window_id": "w3"}),
+    ])
+    await persist_session_events(db_session, workspace_id=workspace.id, source_document=source,
+                                 provider="codex", session_id=session_id, events=events)
+    checkpoint = await capture_checkpoint(db_session, workspace_id=workspace.id, provider="codex",
+                                           session_id=session_id, trigger="manual")
+    checkpoint = await get_checkpoint(db_session, checkpoint.id)
+    return workspace, source, checkpoint
+
+
+async def test_latest_rerun_is_pinned_and_old_failure_is_labeled_in_public_context(client, db_session):
+    workspace, source, checkpoint = await _rerun_capture(db_session)
+    await persist_session_events(
+        db_session, workspace_id=workspace.id, source_document=source, provider="codex", session_id=checkpoint.session_id,
+        events=[NormalizedSessionEvent(provider_event_id="future", sequence_number=102, event_type="command_result", role="tool",
+                                       content="FUTURE_RESULT_ONLY: failed after capture.",
+                                       payload={"command": "pytest tests/test_cache.py", "cwd": "/repo", "exit_code": 1})],
+    )
+    artifact = await _public_context(client, db_session, workspace, checkpoint)
+    retrieval = artifact["retrieval_context"]
+    result = next(item for item in retrieval["latest_commands"]
+                  if item["normalized_command"] == "pytest tests/test_cache.py" and item["cwd"] == "/repo")
+    assert result["status"] == "passed"
+    assert result["source_sequence_number"] == 90
+    assert len(result["superseded_event_ids"]) == 1
+    assert result["source_event_id"] in artifact["portable_details"]["content"]
+    assert any("| passed |" in line and "| 90 |" in line for line in artifact["content"].splitlines())
+    assert "FUTURE_RESULT_ONLY" not in json.dumps(artifact)
+    assert len(retrieval["latest_commands"]) == 3
+    assert sum(item["status"] == "failed" for item in retrieval["latest_commands"]) == 2
+    old_spans = [span for span in retrieval["spans"] if span["source_sequence_number"] == 2]
+    assert all(span["command_state"] == "superseded" and span["latest_result_event_id"] == result["source_event_id"] for span in old_spans)
+    failures = [item for item in artifact["failed_attempts"] if item.get("latest_result_event_id") == result["source_event_id"]]
+    assert failures and all(item["capture_state"] == "superseded" for item in failures)
+    failure_claims = [item for item in artifact["claim_manifest"] if item["kind"] == "failed_attempt" and "test_cache.py" in item["statement"] and result["source_event_id"] in item["statement"]]
+    assert failure_claims and all("superseded at capture" in item["statement"] for item in failure_claims)
+    assert artifact["estimated_tokens"] <= 4_000
+
+
+@pytest.mark.parametrize("status", ["running", "unknown"])
+async def test_unfinished_latest_rerun_does_not_reuse_an_older_terminal_result(db_session, status):
+    _workspace, _source_document, checkpoint = await _rerun_capture(db_session, final_status=status)
+    context = await load_session_retrieval_context(db_session, checkpoint, boundary_sequence=101, access_scope=AccessScope.local())
+    result = next(item for item in context["latest_commands"] if item["cwd"] == "/repo" and item["normalized_command"] == "pytest tests/test_cache.py")
+    assert result["status"] == status
+    assert result["exit_code"] is None
+    assert result["source_sequence_number"] == 90
+    label = "no result recorded" if status == "running" else status
+    assert f"| {label} |" in render_latest_command_state(context)
+    old = next(span for span in context["spans"] if span["source_sequence_number"] == 2)
+    assert old["command_state"] == "superseded"
+    assert old["latest_result_status"] == status

@@ -181,6 +181,42 @@ async def list_tools() -> list[Tool]:
             },
         ),
         Tool(
+            name="get_session_context",
+            description=(
+                "Deterministically reconstruct verified session state from a captured "
+                "checkpoint with zero LLM calls: links delayed async tool polls "
+                "(cell_id/session_id/bash_id), rejects piped exit-0 masks, preserves "
+                "Event #1 constraints in the session timeline, and selects SHA-256 "
+                f"located excerpts within budget. {TRUST_WARNING}"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "workspace_id": {
+                        "type": "string",
+                        "description": "Workspace UUID owning the session checkpoint.",
+                    },
+                    "checkpoint_id": {
+                        "type": "string",
+                        "description": "Optional durable WorkCheckpoint UUID; defaults to latest in workspace.",
+                    },
+                    "repo_path": {
+                        "type": "string",
+                        "description": "Optional local Git repository path for freshness comparison.",
+                    },
+                    "target_model": {
+                        "type": "string",
+                        "description": "Optional target model/profile.",
+                    },
+                    "token_budget": {
+                        "type": "integer",
+                        "description": "Optional token budget (default 4000).",
+                    },
+                },
+                "required": ["workspace_id"],
+            },
+        ),
+        Tool(
             name="search_nodes",
             description=(
                 "Semantic search over components in the knowledge graph. "
@@ -531,6 +567,14 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             token_budget=arguments.get("token_budget"),
             sync_sessions=arguments.get("sync_sessions", True),
         )
+    elif name == "get_session_context":
+        return await _get_session_context(
+            workspace_id=arguments.get("workspace_id"),
+            checkpoint_id=arguments.get("checkpoint_id"),
+            repo_path=arguments.get("repo_path"),
+            target_model=arguments.get("target_model"),
+            token_budget=arguments.get("token_budget"),
+        )
     elif name == "search_nodes":
         return await _search_nodes(arguments["query"], arguments.get("limit", 10))
     elif name == "query_context":
@@ -847,6 +891,164 @@ async def _prepare_task(
         return _error_text("internal_error", str(exc))
 
 
+async def _compile_mcp_session_context(
+    session: AsyncSession,
+    checkpoint: Any,
+    *,
+    access_scope: Any,
+    repo_path: str | None = None,
+    target_model: str | None = None,
+    token_budget: int | None = None,
+) -> dict[str, Any]:
+    from app.services.checkpoint_verifier import compare_checkpoint_repository
+    from app.services.checkpoints import (
+        checkpoint_to_dict,
+        checkpoints_to_dicts,
+        project_background_session_checkpoint_data,
+        resolve_session_handoff_attachment_descriptors,
+        resolve_session_handoff_request_verbatim,
+        resolve_session_handoff_supporting_context,
+    )
+    from app.services.session_context import build_session_context_artifact
+    from app.services.session_retrieval import load_session_retrieval_context
+
+    current_projection = (
+        await checkpoints_to_dicts(session, [checkpoint], access_scope=access_scope)
+    )[0]
+    current_boundary = current_projection.get("boundary") or {}
+    request_verbatim = await resolve_session_handoff_request_verbatim(
+        session,
+        checkpoint,
+        access_scope=access_scope,
+    )
+    supporting_context = await resolve_session_handoff_supporting_context(
+        session,
+        checkpoint,
+        request_verbatim=request_verbatim,
+        access_scope=access_scope,
+    )
+    attachment_descriptors = await resolve_session_handoff_attachment_descriptors(
+        session,
+        checkpoint,
+        request_verbatim=request_verbatim,
+        access_scope=access_scope,
+    )
+    data = checkpoint_to_dict(
+        checkpoint,
+        recovered_goal=request_verbatim,
+        session_tip={
+            "sequence_number": current_boundary.get("session_tip_sequence"),
+            "occurred_at": current_boundary.get("session_tip_at"),
+        },
+    )
+    if not request_verbatim:
+        data = await project_background_session_checkpoint_data(
+            session,
+            checkpoint,
+            checkpoint_data=data,
+            access_scope=access_scope,
+        )
+    repository_comparison = (
+        await compare_checkpoint_repository(
+            checkpoint,
+            fallback_repo_paths=(repo_path,),
+            recorded_session_path=repo_path,
+        )
+        if repo_path
+        else None
+    )
+    boundary_seq = (data.get("boundary") or {}).get("sequence_number")
+    if boundary_seq is None:
+        boundary_seq = checkpoint.last_event_sequence or 0
+    retrieval_context = await load_session_retrieval_context(
+        session,
+        checkpoint,
+        boundary_sequence=int(boundary_seq),
+        access_scope=access_scope,
+    )
+    artifact = build_session_context_artifact(
+        checkpoint,
+        request_verbatim=request_verbatim,
+        supporting_context=supporting_context,
+        trusted_attachment_descriptors=attachment_descriptors,
+        allow_local_artifacts=False,
+        checkpoint_data=data,
+        repository_comparison=repository_comparison,
+        target_model=target_model,
+        token_budget=token_budget,
+        retrieval_context=retrieval_context,
+    )
+    selected_retrieval = artifact.get("retrieval_context") or {}
+    return {
+        "ok": True,
+        "checkpoint_id": str(checkpoint.id),
+        "provider": checkpoint.provider,
+        "session_id": checkpoint.session_id,
+        "schema_version": artifact.get("schema_version"),
+        "markdown": artifact.get("content") or "",
+        "sha256": artifact.get("sha256"),
+        "estimated_tokens": artifact.get("estimated_tokens"),
+        "latest_commands": selected_retrieval.get("latest_commands") or [],
+        "timeline": selected_retrieval.get("timeline") or {},
+        "retrieval_context": selected_retrieval,
+        "quality_report": artifact.get("quality_report"),
+    }
+
+
+async def _get_session_context(
+    *,
+    workspace_id: str | None,
+    checkpoint_id: str | None = None,
+    repo_path: str | None = None,
+    target_model: str | None = None,
+    token_budget: int | None = None,
+) -> list[TextContent]:
+    from app.services.access import AccessScope
+    from app.services.checkpoints import get_checkpoint, latest_checkpoint
+
+    try:
+        workspace_uuid = _required_uuid(workspace_id, "workspace_id")
+        parsed_checkpoint_id = _optional_uuid(checkpoint_id, "checkpoint_id")
+        if token_budget is not None and int(token_budget) <= 0:
+            return _error_text("invalid_input", "token_budget must be positive")
+        access_scope = AccessScope.local()
+        async with AsyncSessionLocal() as session:
+            if parsed_checkpoint_id is not None:
+                checkpoint = await get_checkpoint(session, parsed_checkpoint_id)
+                if checkpoint is None or checkpoint.workspace_id != workspace_uuid:
+                    return _error_text("not_found", f"Checkpoint not found: {parsed_checkpoint_id}")
+            else:
+                checkpoint = await latest_checkpoint(
+                    session,
+                    workspace_id=workspace_uuid,
+                    access_scope=access_scope,
+                )
+                if checkpoint is None:
+                    return _error_text(
+                        "not_found",
+                        f"No durable checkpoint found for workspace: {workspace_uuid}",
+                    )
+            payload = await _compile_mcp_session_context(
+                session,
+                checkpoint,
+                access_scope=access_scope,
+                repo_path=_none_if_blank(repo_path),
+                target_model=_none_if_blank(target_model),
+                token_budget=token_budget,
+            )
+        return _json_text(payload)
+    except (ValueError, TypeError) as exc:
+        return _error_text("invalid_input", str(exc))
+    except (RuntimeError, OSError) as exc:
+        if "no such table" in str(exc).lower():
+            return _error_text("schema_missing", str(exc), retryable=True)
+        logger.exception("get_session_context failed")
+        return _error_text("internal_error", str(exc))
+    except Exception as exc:
+        logger.exception("get_session_context failed")
+        return _error_text("internal_error", str(exc))
+
+
 async def _resume_task(
     *,
     workspace_id: str | None,
@@ -859,6 +1061,7 @@ async def _resume_task(
     sync_sessions: bool,
 ) -> list[TextContent]:
     from app.services.access import AccessScope
+    from app.services.checkpoints import get_checkpoint
     from app.services.continuation import ContinuationError, ContinuationService
 
     try:
@@ -868,10 +1071,11 @@ async def _resume_task(
             return _error_text("invalid_input", "token_budget must be positive")
         if not isinstance(sync_sessions, bool):
             return _error_text("invalid_input", "sync_sessions must be a boolean")
+        access_scope = AccessScope.local()
         async with AsyncSessionLocal() as session:
             result = await ContinuationService(session).prepare(
                 workspace_id=workspace_uuid,
-                access_scope=AccessScope.local(),
+                access_scope=access_scope,
                 repo_path=repository,
                 objective=_none_if_blank(objective),
                 checkpoint_id=_none_if_blank(checkpoint_id),
@@ -884,6 +1088,30 @@ async def _resume_task(
                 sync_sessions=sync_sessions,
             )
             data = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+            resolved_checkpoint_id = (
+                (data.get("checkpoint") or {}).get("id")
+                if isinstance(data.get("checkpoint"), dict)
+                else None
+            )
+            if resolved_checkpoint_id:
+                try:
+                    cp_uuid = UUID(str(resolved_checkpoint_id))
+                except (ValueError, TypeError):
+                    cp_uuid = None
+                if cp_uuid is not None:
+                    checkpoint = await get_checkpoint(session, cp_uuid)
+                    if checkpoint is not None and checkpoint.workspace_id == workspace_uuid:
+                        try:
+                            data["session_context"] = await _compile_mcp_session_context(
+                                session,
+                                checkpoint,
+                                access_scope=access_scope,
+                                repo_path=repository,
+                                target_model=_none_if_blank(target_model),
+                                token_budget=token_budget,
+                            )
+                        except Exception:
+                            logger.debug("Optional MCP session_context attachment skipped", exc_info=True)
             await session.commit()
         return _json_text(data)
     except ContinuationError as exc:

@@ -5,7 +5,6 @@ import DaemonStateIcon from "./components/DaemonStateIcon";
 import ProductLoadingState from "./components/ProductLoadingState";
 import UnderConstructionOverlay from "./components/UnderConstructionOverlay";
 import WorkspaceSwitcher from "./components/WorkspaceSwitcher";
-import { WAITLIST_ONLY } from "./config/deployment";
 import { useWorkspaceSelection } from "./context/WorkspaceContext";
 import {
   Activity,
@@ -28,7 +27,6 @@ const ExecutePage    = lazy(() => import("./pages/MemoryNow"));
 const ProjectMemory  = lazy(() => import("./pages/ProjectMemory"));
 const QueryView    = lazy(() => import("./pages/QueryView"));
 const SourceManager = lazy(() => import("./pages/SourceManager"));
-const Landing      = lazy(() => import("./pages/Landing"));
 const Privacy      = lazy(() => import("./pages/Privacy"));
 const PermissionsTerms = lazy(() => import("./pages/PermissionsTerms"));
 const Connectors   = lazy(() => import("./pages/Connectors"));
@@ -170,14 +168,11 @@ export default function App() {
   return (
     <Suspense fallback={<PageLoader fullScreen />}>
       <Routes>
-        <Route path="/"      element={<Landing />} />
+        <Route path="/" element={<Navigate to="/app" replace />} />
         <Route path="/privacy" element={<Privacy />} />
         <Route path="/permissions-terms" element={<PermissionsTerms />} />
-        <Route
-          path="/app/*"
-          element={WAITLIST_ONLY ? <Navigate to="/" replace /> : <AdminShell />}
-        />
-        <Route path="*"      element={<Navigate to="/" replace />} />
+        <Route path="/app/*" element={<AdminShell />} />
+        <Route path="*" element={<Navigate to="/app" replace />} />
       </Routes>
     </Suspense>
   );

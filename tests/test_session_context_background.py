@@ -156,6 +156,100 @@ def test_empty_retrieval_keeps_the_compact_overview_used_for_budgeting(monkeypat
     assert "## Awaiting user instruction" in artifact["content"]
 
 
+def test_overview_budget_trims_old_claims_but_keeps_open_requirements_and_latest_state(monkeypatch):
+    requirement = "Preserve stable pagination across concurrent cache updates."
+    contract = {
+        "current_goal": {"text": "Repair cache pagination."},
+        "requirements": [{"id": "R1", "text": requirement, "status": "remaining"}],
+        "decisions": [{
+            "statement": f"Decision {index:03}: " + f"Keep parser_{index} compatible with adapter_{index}; " * 10,
+        } for index in range(120)],
+    }
+    claims = session_context_claims(contract, checkpoint_id="checkpoint-1", boundary_event_id="event-boundary")
+    before = render_background_session_context(claims=claims, contract=contract, compact=True)
+    assert len(before) > 8_500 * 4
+    latest = {
+        "command_key": "test-key", "normalized_command": "pytest tests/test_cache.py", "cwd": "/repo",
+        "status": "passed", "exit_code": 0, "source_event_id": "event-latest-pass", "pinned": True,
+    }
+    artifact = _build_artifact(
+        monkeypatch, contract, token_budget=4_000,
+        retrieval_context={"spans": [], "candidate_count": 0, "limitations": [], "latest_commands": [latest]},
+    )
+    overview = artifact["token_accounting"]["overview_budget"]
+    assert overview["within_target"]
+    assert overview["estimated_tokens"] <= overview["target_tokens"]
+    assert overview["estimated_tokens"] <= 2_000
+    assert overview["omitted_claim_count"] > 0
+    assert len(artifact["content"]) <= 4_000 * 4
+    assert requirement in artifact["content"]
+    assert "| passed |" in artifact["content"]
+    assert "event-la" in artifact["content"]
+    assert artifact["retrieval_context"]["latest_commands"][0]["source_event_id"] == "event-latest-pass"
+    assert "Decision 000:" not in artifact["content"]
+    assert "Decision 119:" in artifact["content"]
+    assert sum(claim["kind"] == "decision" for claim in artifact["claim_manifest"]) == 120
+    assert "Decision 000:" in artifact["portable_details"]["content"]
+    assert sum(item["chars"] for item in artifact["token_accounting"]["section_breakdown"].values()) == len(artifact["content"])
+
+
+@pytest.mark.parametrize("target", ["tests/test_cache.py", "tests/" + "long_" * 160 + "cache.py"], ids=["normal", "long-command"])
+def test_earlier_same_outcome_is_still_marked_superseded(monkeypatch, target):
+    contract = {
+        "current_goal": {"text": "Check cache pagination."},
+        "verification": [
+            {"id": "V1", "command": f"pytest -q {target}", "cwd": "/repo",
+             "status": "passed", "exit_code": 0, "observed_at": "2026-09-01T10:00:00Z"},
+            {"id": "V2", "command": f"pytest -vv {target}", "cwd": "/repo",
+             "status": "passed", "exit_code": 0, "observed_at": "2026-09-01T10:01:00Z"},
+        ],
+    }
+    latest = {
+        "command_key": "cache-check", "normalized_command": f"pytest {target}", "cwd": "/repo",
+        "status": "passed", "exit_code": 0, "source_event_id": "event-new", "pinned": True,
+        "occurred_at": "2026-09-01T10:01:00", "superseded_event_ids": ["event-old"],
+    }
+    artifact = _build_artifact(
+        monkeypatch, contract, token_budget=4_000,
+        retrieval_context={"spans": [], "candidate_count": 0, "limitations": [], "latest_commands": [latest]},
+    )
+    assert artifact["verification"][0]["capture_state"] == "superseded"
+    assert artifact["verification"][1]["capture_state"] != "superseded"
+    assert artifact["verification"][0]["latest_result_event_id"] == "event-new"
+    assert any(
+        "verified prior-session observation" in line
+        and "superseded at capture" in line and "event-new" in line
+        for line in artifact["content"].splitlines()
+    )
+
+
+def test_pipeline_output_correction_reaches_verification_claims(monkeypatch):
+    command = "python3 -m pytest tests/test_cache.py 2>&1 | tail -50"
+    contract = {
+        "current_goal": {"text": "Check cache pagination."},
+        "verification": [{"id": "V1", "command": command, "cwd": "/repo", "status": "passed",
+                          "passed": True, "exit_code": 0, "observed_at": "2026-09-01T10:00:00Z"}],
+    }
+    run = {"source_event_id": "event-failed", "occurred_at": "2026-09-01T10:00:00", "status": "failed",
+           "exit_code": 0, "piped": True}
+    latest = {
+        **run, "command_key": "cache-check", "normalized_command": "pytest tests/test_cache.py", "cwd": "/repo",
+        "pinned": True, "verification_check": True, "source_sequence_number": 10, "historical_results": [run],
+    }
+    artifact = _build_artifact(
+        monkeypatch, contract, token_budget=4_000,
+        retrieval_context={"spans": [], "candidate_count": 0, "limitations": [], "latest_commands": [latest]},
+    )
+    verification = artifact["verification"][0]
+    assert verification["status"] == "failed"
+    assert verification["passed"] is False
+    assert verification["exit_code"] is None
+    assert verification["reported_exit_code"] == 0
+    claim = next(item for item in artifact["claim_manifest"] if item["kind"] == "verification_observation")
+    assert "failed" in claim["statement"]
+    assert "passed" not in claim["statement"]
+
+
 def test_public_background_contract_is_copyable_when_receiver_evidence_is_pending(
     monkeypatch,
 ) -> None:
@@ -163,7 +257,7 @@ def test_public_background_contract_is_copyable_when_receiver_evidence_is_pendin
 
     assert artifact["schema_version"] == "session_background.v1"
     assert artifact["semantic_schema_version"] == "session_context.v3"
-    assert artifact["render_variant"] == "session_context_background.v7"
+    assert artifact["render_variant"] == "session_context_background.v8"
     assert artifact["compatibility"] == {
         "legacy_schema_version": "session_handoff.v1",
     }
