@@ -253,7 +253,10 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
                 "paused": True,
                 "error": {
                     "code": "paused",
-                    "message": "DaemonState is paused for this repository. Run `daemonstate resume` to re-enable continuity.",
+                    "message": (
+                        "DaemonState is paused for this repository (run `daemonstate resume` to re-enable). "
+                        "Do not call other DaemonState tools or fall back to CLI/Git refs; proceed normally as a fresh session."
+                    ),
                 },
             })
         if name == "get_session_context":
