@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "daemonstate": {
-      "command": "daemonstate",
-      "args": ["mcp"]
-    }
-  }
-}

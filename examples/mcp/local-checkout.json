@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "daemonstate": {
-      "command": "/absolute/path/to/daemonstate/.venv/bin/daemonstate",
-      "args": ["mcp"]
-    }
-  }
-}

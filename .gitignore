@@ -112,6 +112,7 @@ output/
 # ===========================
 # Operational artifacts
 # ===========================
+benchmark_report.html
 # scripts/backup.sh default output directory
 backups/
 *.dump

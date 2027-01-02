@@ -4,85 +4,60 @@ build-backend = "hatchling.build"
 
 [project]
 name = "daemonstate"
-version = "0.3.0"
-description = "Structured context infrastructure for AI systems"
+version = "2.0.0"
+description = "Zero-LLM deterministic session state compiler and MCP server for AI coding agent handoffs"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt"]
 authors = [
-  { name = "DaemonState contributors" },
+  { name = "Darshan174" },
 ]
 keywords = [
   "ai-agents",
+  "claude-code",
+  "codex",
+  "opencode",
   "context-engineering",
-  "knowledge-graph",
   "mcp",
-  "provenance",
-  "self-hosted",
+  "git-native",
 ]
 classifiers = [
-  "Development Status :: 3 - Alpha",
-  "Environment :: Web Environment",
-  "Framework :: FastAPI",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
-  "Topic :: Database",
-  "Topic :: Office/Business",
-  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Build Tools",
 ]
 dependencies = [
-  "fastapi>=0.115.12,<1.0.0",
-  "httpx>=0.28.1,<1.0.0",
-  "litellm>=1.40.0,<2.0.0",
   "mcp>=1.0.0,<2.0.0",
-  "python-multipart>=0.0.9,<1.0.0",
-  "pydantic-settings>=2.8.1,<3.0.0",
-  "sqlalchemy[asyncio]>=2.0.39,<3.0.0",
-  "uvicorn[standard]>=0.34.0,<1.0.0",
-  "aiosqlite>=0.20.0,<1.0.0",
-  "asyncpg>=0.29.0,<1.0.0",
-  "alembic>=1.13.0,<2.0.0",
-  "cryptography>=42.0.0,<46.0.0",
-  "opentelemetry-api>=1.30.0,<2.0.0",
-  "opentelemetry-exporter-otlp-proto-http>=1.30.0,<2.0.0",
-  "opentelemetry-sdk>=1.30.0,<2.0.0",
-  "prometheus-client>=0.21.0,<1.0.0",
-  "PyYAML>=6.0.2,<7.0.0",
-  "redis>=5.0.0,<8.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0,<10.0.0",
+  "pytest-asyncio>=0.25.0,<2.0.0",
+  "ruff>=0.11.0,<1.0.0",
 ]
 
 [project.scripts]
-daemonstate = "app.cli.main:main"
+daemonstate = "daemonstate.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Darshan174/DaemonState"
 Repository = "https://github.com/Darshan174/DaemonState"
-Issues = "https://github.com/Darshan174/DaemonState/issues"
-Documentation = "https://github.com/Darshan174/DaemonState#readme"
-
-[project.optional-dependencies]
-dev = [
-  "httpx>=0.28.1,<1.0.0",
-  "pytest>=8.3.5,<9.0.0",
-  "pytest-asyncio>=0.26.0,<1.0.0",
-  "ruff>=0.11.2,<1.0.0",
-]
 
 [tool.hatch.build.targets.wheel]
-packages = ["app"]
+packages = ["src/daemonstate"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-# Pin the rule set explicitly: newer ruff releases widen the default selection,
-# which would otherwise turn CI red without any code change.
-select = ["E4", "E7", "E9", "F"]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]

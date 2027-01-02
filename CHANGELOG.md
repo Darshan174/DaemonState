@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.0 - 2027-01-02
+
+### Changed
+
+- **Replaced the legacy v1 server/database monolith on `main` with DaemonState v2**
+  (`src/daemonstate/`, `<3,600` LOC, single runtime dependency `mcp`, enforced
+  `<= 400`-line file & `4,000`-LOC source budget ratchet via
+  `scripts/check_max_lines.py`).
+- Replaced SQLite/PostgreSQL/Alembic checkpoint storage with immutable hidden
+  Git-ref checkpoints (`refs/daemonstate/checkpoints/<branch>/*`) that travel
+  cleanly across Git worktrees without dirtying `git status`.
+- Added live Git status + stdlib AST/regex repo symbol mapping
+  (`src/daemonstate/repo_map.py`) and universal worktree + multi-profile local
+  session discovery for Claude Code, Codex, and OpenCode.
+- Preserved `frontend/` (powering `www.daemonstate.com` via Cloudflare Workers)
+  and `docs/benchmarks/` on `main`.
+- Archived the full v1 FastAPI/PostgreSQL/desktop platform unmodified on the
+  `archive/v1-platform` branch and `v1-legacy-platform` tag.
+
 ## 0.3.0 - 2026-12-26
 
 ### Added

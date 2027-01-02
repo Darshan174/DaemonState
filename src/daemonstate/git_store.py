@@ -1,0 +1,159 @@
+"""Git-native checkpoint persistence using hidden Git refs (zero working-tree noise)."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from daemonstate.models import HandoffPack
+
+REF_PREFIX = "refs/daemonstate/checkpoints"
+
+
+class GitStoreError(RuntimeError):
+    """Raised when a Git repository or checkpoint ref operation fails."""
+
+
+def _run_git(
+    repo_path: Path,
+    args: list[str],
+    *,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo_path), *args],
+            input=input_bytes,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitStoreError(f"git command failed: {exc}") from exc
+
+
+def resolve_git_root(path: str | Path = ".") -> Path:
+    target = Path(path).expanduser().resolve()
+    proc = _run_git(target, ["rev-parse", "--show-toplevel"])
+    if proc.returncode != 0:
+        raise GitStoreError(f"Not inside a Git repository: {target}")
+    return Path(proc.stdout.decode("utf-8").strip())
+
+
+def current_branch(repo_path: Path) -> str:
+    proc = _run_git(repo_path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if proc.returncode != 0:
+        return "detached"
+    name = proc.stdout.decode("utf-8").strip()
+    return name or "detached"
+
+
+def _safe_branch_slug(branch: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", branch.strip()).strip("-.")
+    return slug or "detached"
+
+
+def save_checkpoint(
+    repo_path: str | Path,
+    pack: HandoffPack,
+    *,
+    branch: str | None = None,
+) -> dict[str, str]:
+    """Store an immutable JSON HandoffPack blob under refs/daemonstate/checkpoints/<branch>."""
+    root = resolve_git_root(repo_path)
+    branch_name = branch or current_branch(root)
+    slug = _safe_branch_slug(branch_name)
+    now = datetime.now(UTC)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+
+    payload = {
+        **pack.to_dict(),
+        "saved_at_utc": now.isoformat(),
+        "git_branch": branch_name,
+        "git_root": str(root),
+    }
+    raw = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+
+    hashed = _run_git(root, ["hash-object", "-w", "--stdin"], input_bytes=raw)
+    if hashed.returncode != 0:
+        raise GitStoreError(hashed.stderr.decode("utf-8", "replace").strip() or "hash-object failed")
+    blob_oid = hashed.stdout.decode("utf-8").strip()
+
+    immutable_ref = f"{REF_PREFIX}/{slug}/{stamp}-{blob_oid[:8]}"
+    latest_ref = f"{REF_PREFIX}/{slug}/latest"
+    for ref in (immutable_ref, latest_ref):
+        upd = _run_git(root, ["update-ref", ref, blob_oid])
+        if upd.returncode != 0:
+            raise GitStoreError(upd.stderr.decode("utf-8", "replace").strip() or f"update-ref failed: {ref}")
+
+    return {
+        "blob_oid": blob_oid,
+        "ref": immutable_ref,
+        "latest_ref": latest_ref,
+        "branch": branch_name,
+        "repo_root": str(root),
+    }
+
+
+def load_checkpoint(
+    repo_path: str | Path,
+    *,
+    ref: str | None = None,
+    branch: str | None = None,
+) -> dict[str, Any] | None:
+    """Load a stored checkpoint JSON payload from a hidden Git ref."""
+    root = resolve_git_root(repo_path)
+    target_ref = ref or f"{REF_PREFIX}/{_safe_branch_slug(branch or current_branch(root))}/latest"
+    proc = _run_git(root, ["cat-file", "-p", target_ref])
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise GitStoreError(f"Corrupt checkpoint payload at {target_ref}: {exc}") from exc
+    return data if isinstance(data, dict) else None
+
+
+def list_checkpoints(
+    repo_path: str | Path,
+    *,
+    branch: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """List saved hidden-ref checkpoints for a branch (or all branches when branch is None)."""
+    root = resolve_git_root(repo_path)
+    pattern = f"{REF_PREFIX}/{_safe_branch_slug(branch)}" if branch else REF_PREFIX
+    proc = _run_git(
+        root,
+        ["for-each-ref", "--format=%(refname) %(objectname)", pattern],
+    )
+    if proc.returncode != 0:
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.strip().split()
+        if len(parts) != 2:
+            continue
+        ref_name, oid = parts
+        if ref_name.endswith("/latest"):
+            continue
+        data = load_checkpoint(root, ref=ref_name)
+        if not data:
+            continue
+        entries.append({
+            "ref": ref_name,
+            "blob_oid": oid,
+            "saved_at_utc": data.get("saved_at_utc"),
+            "branch": data.get("git_branch"),
+            "provider": data.get("provider"),
+            "session_id": data.get("session_id"),
+            "boundary_sequence": data.get("boundary_sequence"),
+            "estimated_tokens": data.get("estimated_tokens"),
+            "markdown_sha256": data.get("markdown_sha256"),
+        })
+    entries.sort(key=lambda item: str(item.get("saved_at_utc") or ""), reverse=True)
+    return entries[:limit]
