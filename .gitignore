@@ -50,6 +50,7 @@ pip-delete-this-directory.txt
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/dummy-non-existing-folder/
 frontend/.cache/
 frontend/.wrangler/
 .npm
