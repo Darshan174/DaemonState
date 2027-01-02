@@ -15,6 +15,7 @@ _POLL_KEYS = {
     "wait": ("cell", "cell_id"),
     "write_stdin": ("session", "session_id"),
     "bashoutput": ("bash", "bash_id"),
+    "taskoutput": ("task", "task_id"),
 }
 _RUNNING_HANDLES = (
     ("cell", re.compile(r"^\s*Script running with cell ID\s+([\w-]+)", re.I | re.M)),
@@ -26,7 +27,15 @@ _RUNNING_HANDLES = (
             re.I | re.M,
         ),
     ),
+    (
+        "task",
+        re.compile(
+            r"^\s*(?:Command running in (?:the )?background with (?:task )?ID|Background task running with ID)\s*:?\s*([\w-]+)",
+            re.I | re.M,
+        ),
+    ),
 )
+_HANDLE_FAST_HINTS = ("running", "pending", "cell_id", "session_id", "bash_id", "task_id")
 _COMMAND_PROPERTY = re.compile(r"""(?:\b(?:cmd|command)\s*:|["'](?:cmd|command)["']\s*:)""")
 _WRAPPED_POLL = re.compile(
     r"^\s*(?:(?:const|let|var)\s+\w+\s*=\s*|(?:text|console\.log)\(\s*)?"
@@ -42,8 +51,11 @@ def _tool_name(value: Any) -> str:
 def _parse_input(value: Any) -> dict[str, Any]:
     if isinstance(value, Mapping):
         return dict(value)
+    text = str(value or "").lstrip()
+    if not text.startswith("{"):
+        return {}
     try:
-        parsed = json.loads(str(value or ""))
+        parsed = json.loads(text)
     except (ValueError, TypeError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
@@ -58,7 +70,7 @@ def _valid_handle(value: Any) -> str | None:
 
 def _wrapped_poll(value: Any) -> tuple[str, dict[str, str]] | None:
     """Statically parse a single literal tools.wait/write_stdin inside JS exec."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "tools." not in value:
         return None
     text = re.sub(r"(?m)^\s*//[^\n]*\n", "", value).strip()
     match = _WRAPPED_POLL.match(text)
@@ -115,7 +127,10 @@ def _result_body(text: str) -> str:
 
 
 def _result_objects(text: str):
-    pending: list[tuple[Any, int]] = [(_parse_input(_result_body(text)), 0)]
+    body = _result_body(text)
+    if not body.lstrip().startswith(("{", "[")):
+        return
+    pending: list[tuple[Any, int]] = [(_parse_input(body), 0)]
     while pending:
         value, depth = pending.pop()
         if depth > 8:
@@ -127,16 +142,21 @@ def _result_objects(text: str):
             )
         elif isinstance(value, list):
             pending.extend((item, depth + 1) for item in value[:256])
-        elif isinstance(value, str):
+        elif isinstance(value, str) and value.lstrip().startswith("{"):
             parsed = _parse_input(value)
             if parsed:
                 pending.append((parsed, depth + 1))
 
 
 def _running_handles(text: str) -> list[tuple[str, str]]:
+    low = text.lower()
+    if not any(h in low for h in _HANDLE_FAST_HINTS):
+        return []
+    unwrapped = unwrap_output_text(text)
+    bodies = (text,) if unwrapped == text else (text, unwrapped)
     found = [
         (kind, m.group(1))
-        for body in (text, unwrap_output_text(text))
+        for body in bodies
         for kind, pat in _RUNNING_HANDLES
         for m in pat.finditer(body)
     ]
@@ -153,13 +173,16 @@ def _running_handles(text: str) -> list[tuple[str, str]]:
                 val = _valid_handle(envelope.get(key))
                 if val:
                     found.append((kind, val))
-    bash = re.search(r"<bash_id>([\w-]+)</bash_id>", text)
-    if bash and re.search(r"<status>running</status>", text):
-        found.append(("bash", bash.group(1)))
+    for tag, kind in (("bash_id", "bash"), ("task_id", "task")):
+        match = re.search(rf"<{tag}>([\w-]+)</{tag}>", text)
+        if match and re.search(r"<status>\s*(?:running|pending)\s*</status>", text, re.I):
+            found.append((kind, match.group(1)))
     return list(dict.fromkeys(found))
 
 
 def _explicit_result_exit(text: str) -> int | None:
+    unwrapped = unwrap_output_text(text)
+    bodies = (text,) if unwrapped == text else (text, unwrapped)
     values = {
         int(m.group(1))
         for pat in (
@@ -167,7 +190,7 @@ def _explicit_result_exit(text: str) -> int | None:
             r"(?:Process exited with code|Exit code:)\s*(-?\d+)",
             r"<exit_code>\s*(-?\d+)\s*</exit_code>",
         )
-        for body in (text, unwrap_output_text(text))
+        for body in bodies
         for m in re.finditer(pat, body, re.I)
     }
     values.update(
@@ -205,9 +228,15 @@ class AsyncResultLinker:
                 else:
                     arguments = _parse_input(raw)
                 key = _POLL_KEYS[name][1] if name in _POLL_KEYS else None
+                poll_input: dict[str, Any] = {}
+                if key:
+                    val = arguments.get(key)
+                    if val is None and name == "taskoutput":
+                        val = arguments.get("bash_id")
+                    poll_input[key] = val
                 self.calls[call_id] = {
                     "name": name,
-                    "input": {key: arguments.get(key)} if key else {},
+                    "input": poll_input,
                     "wrapped": bool(wrapped),
                     "reference": _ref(event),
                     "ambiguous": isinstance(raw, str)
@@ -220,14 +249,12 @@ class AsyncResultLinker:
 
         text = event.content or ""
         handles = _running_handles(text)
-        active = (
-            bool(handles)
-            or bool(re.search(r"<status>\s*(?:running|pending)\s*</status>", text, re.I))
-            or any(
+        active = bool(handles)
+        if not active and ("running" in text.lower() or "pending" in text.lower()):
+            active = bool(re.search(r"<status>\s*(?:running|pending)\s*</status>", text, re.I)) or any(
                 str(v.get("status") or "").casefold() in {"running", "pending"}
                 for v in _result_objects(text)
             )
-        )
         if active:
             payload.update(status="running", exit_code=None, passed=None)
 
@@ -243,7 +270,13 @@ class AsyncResultLinker:
                 if call and call["name"] == name
                 else None
             )
-            origin = self.pending.get((kind, handle)) if handle else None
+            if handle:
+                origin = self.pending.get((kind, handle))
+                if origin is None and kind in {"task", "bash"}:
+                    alt = "bash" if kind == "task" else "task"
+                    origin = self.pending.get((alt, handle))
+                    if origin is not None:
+                        kind = alt
             if origin is None:
                 self.unlinked_results += 1
                 payload.update(command=None, async_link_status="unlinked")

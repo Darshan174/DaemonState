@@ -1,17 +1,24 @@
-"""Repo- and worktree-scoped local session discovery across Claude Code, Codex, and OpenCode."""
+"""Repo- and worktree-scoped local session discovery across Claude Code, Codex, OpenCode, and Cursor."""
 
 from __future__ import annotations
 
 import subprocess
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 
 from daemonstate.models import SessionTranscript
 from daemonstate.parsers.claude import discover_claude_files, parse_claude_file, peek_claude_cwd
 from daemonstate.parsers.codex import discover_codex_files, parse_codex_file, peek_codex_cwd
+from daemonstate.parsers.cursor import (
+    cursor_slug_for_file,
+    discover_cursor_files,
+    parse_cursor_file,
+    path_to_cursor_slug,
+)
 from daemonstate.parsers.opencode import discover_opencode_sessions
 
-ALL_PROVIDERS = ("claude", "codex", "opencode")
+ALL_PROVIDERS = ("claude", "codex", "opencode", "cursor")
 
 
 def _norm_path(raw: str | Path) -> Path | None:
@@ -19,6 +26,16 @@ def _norm_path(raw: str | Path) -> Path | None:
         return Path(raw).expanduser().resolve()
     except OSError:
         return None
+
+
+def _ts_epoch(iso: str | None) -> float:
+    """Parse ISO-8601 timestamps consistently regardless of 'Z' vs '+00:00' suffix."""
+    if not iso:
+        return 0.0
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def _git_worktree_roots(repo_root: Path) -> list[Path]:
@@ -77,6 +94,19 @@ def _matches_repo(
     return False
 
 
+def _match_cursor_slug(slug: str | None, repo_roots: list[Path]) -> Path | None:
+    if not repo_roots:
+        return None
+    if not slug:
+        return None
+    slug_low = slug.lower()
+    for root in repo_roots:
+        root_slug = path_to_cursor_slug(root).lower()
+        if slug_low == root_slug or slug_low.startswith(root_slug + "-"):
+            return root
+    return None
+
+
 def discover_sessions(
     repo_path: str | Path | None = None,
     *,
@@ -86,6 +116,7 @@ def discover_sessions(
     claude_home: str | Path | None = None,
     codex_home: str | Path | None = None,
     opencode_home: str | Path | None = None,
+    cursor_home: str | Path | None = None,
 ) -> list[SessionTranscript]:
     """Discover newest local coding-agent sessions for a repo (including all Git worktrees)."""
     requested = tuple(dict.fromkeys(p.strip().lower() for p in (providers or ALL_PROVIDERS)))
@@ -146,7 +177,22 @@ def discover_sessions(
             if _matches_repo(transcript.cwd, repo_roots, repo_name):
                 _add(transcript)
 
-    found.sort(key=lambda s: (s.updated_at or "", s.session_id), reverse=True)
+    if "cursor" in requested:
+        matched = 0
+        for path in discover_cursor_files(cursor_home, limit=scan_limit):
+            slug = cursor_slug_for_file(path)
+            matched_root = _match_cursor_slug(slug, repo_roots)
+            if repo_roots and matched_root is None:
+                continue
+            cwd_hint = str(matched_root) if matched_root else None
+            transcript = parse_cursor_file(path, cwd_hint=cwd_hint)
+            if transcript and (not repo_roots or matched_root is not None or _matches_repo(transcript.cwd, repo_roots, repo_name)):
+                if _add(transcript):
+                    matched += 1
+                    if matched >= limit:
+                        break
+
+    found.sort(key=lambda s: (_ts_epoch(s.updated_at), s.session_id), reverse=True)
     return found[:limit]
 
 
@@ -158,6 +204,7 @@ def discover_latest_session(
     claude_home: str | Path | None = None,
     codex_home: str | Path | None = None,
     opencode_home: str | Path | None = None,
+    cursor_home: str | Path | None = None,
 ) -> SessionTranscript | None:
     sessions = discover_sessions(
         repo_path,
@@ -167,5 +214,6 @@ def discover_latest_session(
         claude_home=claude_home,
         codex_home=codex_home,
         opencode_home=opencode_home,
+        cursor_home=cursor_home,
     )
     return sessions[0] if sessions else None

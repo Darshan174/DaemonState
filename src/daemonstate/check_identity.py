@@ -8,6 +8,7 @@ import posixpath
 import re
 import shlex
 from dataclasses import dataclass
+from functools import lru_cache
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,10 @@ _PYTEST_BOOLEAN = {
     "--strict-markers", "--strict-config", "--strict", "--pyargs", "--doctest-modules",
     "--continue-on-collection-errors", "--runxfail", "--keep-duplicates", "--noconftest",
 }
+_JS_IGNORED = {"--silent", "--verbose", "--color", "--no-color", "--run", "--watch=false"}
+_JS_DISPLAY_VALUES = {"--reporter", "--reporters"}
+_RUFF_IGNORED = {"--quiet", "-q", "--verbose", "-v", "--no-cache", "--statistics"}
+_RUFF_DISPLAY_VALUES = {"--output-format"}
 
 
 def _output_stage(words: list[str]) -> bool:
@@ -129,6 +134,101 @@ def _pytest_arguments(args: list[str], cwd: str) -> tuple[tuple[str, ...], tuple
     return tuple(sorted(set(targets or ["."]))), tuple([*exprs, *selection])
 
 
+def _js_test_arguments(args: list[str], cwd: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    rest = args[1:] if args[:1] == ["run"] else list(args)
+    targets, other, filters, i = [], [], {}, 0
+    while i < len(rest):
+        word, i = rest[i], i + 1
+        if not word.startswith("-"):
+            targets.append(_target(word, cwd))
+        elif word in _JS_IGNORED:
+            continue
+        else:
+            name, eq, val = word.partition("=")
+            if name in _JS_DISPLAY_VALUES:
+                i += int(not eq and i < len(rest))
+            elif name in {"-t", "--testNamePattern", "--test-name-pattern"}:
+                if not eq and i < len(rest):
+                    val, i = rest[i], i + 1
+                filters["-t"] = val
+            else:
+                other.append(word)
+                if not eq and i < len(rest) and not rest[i].startswith("-"):
+                    other.append(rest[i])
+                    i += 1
+    return tuple(sorted(set(targets or ["."]))), tuple([*(x for kv in sorted(filters.items()) for x in kv), *other])
+
+
+def _ruff_arguments(args: list[str], cwd: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    targets, selection, i = [], [], 0
+    while i < len(args):
+        word, i = args[i], i + 1
+        if not word.startswith("-"):
+            targets.append(_target(word, cwd))
+        elif word in _RUFF_IGNORED:
+            continue
+        else:
+            name, eq, _ = word.partition("=")
+            if name in _RUFF_DISPLAY_VALUES:
+                i += int(not eq and i < len(args))
+            else:
+                selection.append(word)
+                if not eq and i < len(args) and not args[i].startswith("-"):
+                    selection.append(args[i])
+                    i += 1
+    return tuple(sorted(set(targets or ["."]))), tuple(selection)
+
+
+def _cargo_arguments(args: list[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    sub, rest = (args[0], args[1:]) if args else ("test", [])
+    if sub != "test":
+        return (sub,), tuple(rest)
+    filters, other, i = [], [], 0
+    while i < len(rest):
+        word, i = rest[i], i + 1
+        if word == "--":
+            other.extend(rest[i:])
+            break
+        if not word.startswith("-"):
+            filters.extend(["--filter", word])
+            continue
+        name, eq, val = word.partition("=")
+        if name in {"-p", "--package", "--test", "--bin"}:
+            if not eq and i < len(rest):
+                val, i = rest[i], i + 1
+            filters.extend([name, val])
+        elif word in {"--lib", "--doc"}:
+            filters.extend([word, "1"])
+        elif word not in {"-q", "--quiet", "-v", "--verbose"}:
+            other.append(word)
+    return ("test",), tuple([*filters, *other])
+
+
+def _go_arguments(args: list[str], cwd: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    sub, rest = (args[0], args[1:]) if args else ("test", [])
+    if sub != "test":
+        return (sub,), tuple(rest)
+    targets, filters, other, i = [], [], [], 0
+    while i < len(rest):
+        word, i = rest[i], i + 1
+        if not word.startswith("-"):
+            targets.append(word if word.endswith("/...") or word == "./..." else _target(word, cwd))
+        elif word in {"-v", "-count=1"}:
+            continue
+        else:
+            name, eq, val = word.partition("=")
+            if name == "-run":
+                if not eq and i < len(rest):
+                    val, i = rest[i], i + 1
+                filters.extend(["-run", val])
+            else:
+                other.append(word)
+                if not eq and i < len(rest) and not rest[i].startswith("-"):
+                    other.append(rest[i])
+                    i += 1
+    return tuple(sorted(set(targets or ["."]))), tuple([*filters, *other])
+
+
 def _family(words: list[str]) -> str | None:
     if not words:
         return None
@@ -152,6 +252,7 @@ def _family(words: list[str]) -> str | None:
     return None
 
 
+@lru_cache(maxsize=512)
 def parse_check_command(command: str, cwd: str | None = None) -> CheckIdentity:
     """Normalize a verification command without executing shell code."""
     directory = posixpath.normpath(cwd) if cwd else ""
@@ -225,6 +326,16 @@ def parse_check_command(command: str, cwd: str | None = None) -> CheckIdentity:
         if family == "pytest":
             targets, selection = _pytest_arguments(words[1:], directory)
             words = ["pytest", *targets, *selection]
+        elif family in {"vitest", "jest"}:
+            targets, selection = _js_test_arguments(words[1:], directory)
+            words = [family, *targets, *selection]
+        elif family == "ruff":
+            targets, selection = _ruff_arguments(words[2:], directory)
+            words = ["ruff", "check", *targets, *selection]
+        elif family == "cargo":
+            targets, selection = _cargo_arguments(words[1:])
+        elif family == "go":
+            targets, selection = _go_arguments(words[1:], directory)
         display_words = words
         words = [*environment, *words]
     normalized = shlex.join(words)
@@ -239,26 +350,43 @@ def parse_check_command(command: str, cwd: str | None = None) -> CheckIdentity:
 def _covers_target(later: str, earlier: str) -> bool:
     if later == earlier:
         return True
-    if later == ".":
+    if later in {".", "./..."}:
         return not posixpath.isabs(earlier) and earlier != ".." and not earlier.startswith("../")
+    if later.endswith("/..."):
+        prefix = later[:-4].lstrip("./")
+        clean = earlier.lstrip("./")
+        return clean == prefix or clean.startswith(prefix + "/")
     if "::" in later:
         return earlier.startswith(later + "::")
     return earlier.startswith(later + "::") or earlier.startswith(later.rstrip("/") + "/")
 
 
+_FILTER_FLAGS_BY_FAMILY = {
+    "pytest": frozenset({"-k", "-m"}),
+    "vitest": frozenset({"-t"}),
+    "jest": frozenset({"-t"}),
+    "cargo": frozenset({"--filter", "-p", "--package", "--test", "--bin", "--lib", "--doc"}),
+    "go": frozenset({"-run"}),
+    "ruff": frozenset(),
+}
+
+
 def covers_check(later: CheckIdentity, earlier: CheckIdentity) -> bool:
-    """Whether a later successful pytest scope strictly covers an earlier target."""
+    """Whether a later successful check scope conservatively covers an earlier target."""
     if not later.verification or not earlier.verification:
         return False
-    if later.family != "pytest" or earlier.family != "pytest":
+    if later.family != earlier.family or later.family not in _FILTER_FLAGS_BY_FAMILY:
         return False
     if (later.cwd, later.environment) != (earlier.cwd, earlier.environment):
         return False
+    allowed = _FILTER_FLAGS_BY_FAMILY[later.family]
     earlier_only_filters = len(earlier.selection_flags) % 2 == 0 and all(
-        flag in {"-k", "-m"} for flag in earlier.selection_flags[::2]
+        flag in allowed for flag in earlier.selection_flags[::2]
     )
     if later.selection_flags != earlier.selection_flags and not (
         not later.selection_flags and earlier_only_filters
     ):
+        return False
+    if not later.targets or not earlier.targets:
         return False
     return all(any(_covers_target(new, old) for new in later.targets) for old in earlier.targets)

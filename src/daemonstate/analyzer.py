@@ -1,4 +1,4 @@
-"""Chronological event analysis: async linking, check state, supersession, and span extraction."""
+"""Chronological event analysis: async linking, check state, supersession, staleness, and spans."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from daemonstate.timeline import SessionTimeline, authored_request
 
 MAX_RECENT_EVENTS = 5_000
 MAX_SPAN_CHARS = 1_400
+MAX_TOOL_FIELD_SCAN = 16_000
 
 _SIGNALS = (
     ("reasoning", 5, re.compile(r"\b(because|instead|root cause|reason|trade.?off|diagnos\w*|means that)\b", re.I)),
@@ -42,7 +43,17 @@ _CONTROL_BLOCK = re.compile(
 _COMPACTION = "This session is being continued from a previous conversation that ran out of context."
 
 
-def _extract_fields(event: SessionEvent):
+def _decode_json_if_possible(text: str) -> Any:
+    stripped = text.lstrip()
+    if not stripped.startswith(("{", "[")) or len(text) > 2_000_000:
+        return None
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _extract_fields(event: SessionEvent, *, decoded: Any = None):
     text = event.content or ""
     if event.role in {"system", "developer"} or text.lstrip().startswith(_COMPACTION):
         return
@@ -58,10 +69,6 @@ def _extract_fields(event: SessionEvent):
         return
     if event.event_type not in {"tool_result", "command_result"}:
         return
-    try:
-        decoded = json.loads(text)
-    except (ValueError, TypeError, RecursionError):
-        decoded = None
     if isinstance(decoded, (dict, list)):
         found = False
 
@@ -93,34 +100,42 @@ def _extract_fields(event: SessionEvent):
     yield "content", text[start:], start
 
 
-def _windows(text: str):
-    start = 0
-    while start < len(text):
-        while start < len(text) and text[start].isspace():
-            start += 1
-        if start == len(text):
-            break
-        end = min(start + MAX_SPAN_CHARS, len(text))
-        if end < len(text):
-            for sep in ("\n\n", "\n", " "):
-                split = text.rfind(sep, start + 100, end)
-                if split >= 0:
-                    end = split
-                    break
-        while end > start and text[end - 1].isspace():
-            end -= 1
-        yield start, end, text[start:end]
-        start = end
+def _windows(text: str, *, is_tool: bool = False):
+    """Yield bounded windows; for huge tool blobs, inspect head and tail where verdicts live."""
+    segments: list[tuple[int, str]]
+    if is_tool and len(text) > MAX_TOOL_FIELD_SCAN:
+        half = MAX_TOOL_FIELD_SCAN // 2
+        segments = [(0, text[:half]), (len(text) - half, text[-half:])]
+    else:
+        segments = [(0, text)]
+    for base_off, seg in segments:
+        start = 0
+        while start < len(seg):
+            while start < len(seg) and seg[start].isspace():
+                start += 1
+            if start == len(seg):
+                break
+            end = min(start + MAX_SPAN_CHARS, len(seg))
+            if end < len(seg):
+                for sep in ("\n\n", "\n", " "):
+                    split = seg.rfind(sep, start + 100, end)
+                    if split >= 0:
+                        end = split
+                        break
+            while end > start and seg[end - 1].isspace():
+                end -= 1
+            yield base_off + start, base_off + end, seg[start:end]
+            start = end
 
 
-def _signal(text: str, event: SessionEvent, command: str) -> tuple[str, int]:
-    hits = [(kind, weight) for kind, weight, pat in _SIGNALS if pat.search(text)]
-    score = sum(weight for _, weight in hits)
-    if event.role == "user":
-        return "user", score + 4
+def _signal(text: str, event: SessionEvent, command: str, *, is_final_assistant: bool = False) -> tuple[str, int]:
     if event.event_type in {"command_result", "tool_result"}:
         lines = text.splitlines()
         code_lines = sum(bool(_CODE_LINE.match(ln)) for ln in lines)
+        if code_lines > max(2, len(lines) // 3) and not _OBS_CMD.search(command):
+            return "tool", 0
+        hits = [(kind, weight) for kind, weight, pat in _SIGNALS if pat.search(text)]
+        score = sum(weight for _, weight in hits)
         if code_lines > max(2, len(lines) // 3):
             score -= 9
         if _OBS_CMD.search(command):
@@ -128,8 +143,13 @@ def _signal(text: str, event: SessionEvent, command: str) -> tuple[str, int]:
         if command and len(text) <= MAX_SPAN_CHARS and code_lines <= 2:
             score = max(score, 5)
         return "tool", score - 2
+    hits = [(kind, weight) for kind, weight, pat in _SIGNALS if pat.search(text)]
+    score = sum(weight for _, weight in hits)
+    if event.role == "user":
+        return "user", score + 4
     kind = next((k for k, _ in hits if k in {"reasoning", "failure"}), "discussion")
-    return kind, max(score, 3 if len(text) >= 80 else 0)
+    floor = 6 if is_final_assistant else (3 if len(text) >= 80 else 0)
+    return kind, max(score, floor)
 
 
 def _command_record(event: SessionEvent, payload: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -163,6 +183,22 @@ def _command_record(event: SessionEvent, payload: Mapping[str, Any]) -> dict[str
     }
 
 
+def _edited_paths(payload: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    raw = payload.get("edited_paths")
+    if isinstance(raw, list):
+        paths.extend(str(p).strip() for p in raw if str(p).strip())
+    inp = payload.get("input")
+    if isinstance(inp, Mapping):
+        tname = str(payload.get("tool_name") or "").rsplit(".", 1)[-1].lower()
+        if tname in {"edit", "write", "multiedit", "notebookedit", "write_file", "edit_file", "apply_patch"}:
+            for key in ("file_path", "path", "target_file", "notebook_path"):
+                val = inp.get(key)
+                if isinstance(val, str) and val.strip():
+                    paths.append(val.strip())
+    return list(dict.fromkeys(paths))
+
+
 def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | None = None) -> dict[str, Any]:
     """Single chronological pass over capture-bounded events; zero LLM calls."""
     ordered = sorted(
@@ -173,10 +209,15 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
     timeline = SessionTimeline()
     recent: deque[tuple[SessionEvent, dict[str, Any], dict[str, Any] | None]] = deque(maxlen=MAX_RECENT_EVENTS)
     command_runs: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    file_edits: list[tuple[int, list[str]]] = []
     eligible = sensitive = injections = unattributed = 0
+    final_assistant_id: str | None = None
 
     for event in ordered:
         payload = linker.observe(event)
+        edited = _edited_paths(payload)
+        if edited:
+            file_edits.append((event.sequence_number, edited))
         req = authored_request(event)
         if req:
             timeline.request(event, req)
@@ -184,6 +225,7 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
             text = event.content or ""
             if redact_text(text) == text and prompt_injection_risk(text) < INJECTION_RISK_LIMIT:
                 timeline.assistant(event, text)
+                final_assistant_id = event.event_id
         record = _command_record(event, payload)
         payload.pop("async_result_output", None)
         if record is not None:
@@ -203,26 +245,24 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
     for event, payload, record in reversed(recent):
         command = redact_text(payload.get("command"))
         is_tool = event.event_type in {"tool_result", "command_result"}
-        if is_tool and has_structured_secret(event.content or ""):
+        decoded = _decode_json_if_possible(event.content or "") if is_tool else None
+        if is_tool and has_structured_secret(event.content or "", decoded=decoded):
             sensitive += 1
             continue
-        fields = list(_extract_fields(event))
+        fields = list(_extract_fields(event, decoded=decoded))
+        if not fields:
+            continue
         if is_tool and prompt_injection_risk("\n".join(t for _, t, _ in fields)) >= INJECTION_RISK_LIMIT:
             injections += 1
             continue
+        is_final = event.event_id == final_assistant_id
         for field_idx, (field, text, offset) in enumerate(fields):
             if redact_text(text) != text:
                 sensitive += 1
                 continue
-            if is_tool and prompt_injection_risk(text) >= INJECTION_RISK_LIMIT:
-                injections += 1
-                continue
-            for start, end, excerpt in _windows(text):
-                kind, score = _signal(excerpt, event, command)
-                if score < 3 or (len(excerpt) < 12 and not command):
-                    continue
-                if is_tool and prompt_injection_risk(excerpt) >= INJECTION_RISK_LIMIT:
-                    injections += 1
+            for start, end, excerpt in _windows(text, is_tool=is_tool):
+                kind, score = _signal(excerpt, event, command, is_final_assistant=is_final)
+                if score < 3 or (len(excerpt) < 12 and not command and not is_final):
                     continue
                 digest = sha256_text(excerpt)
                 spans.append({
@@ -242,6 +282,7 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
                     "start_char": offset + start,
                     "end_char": offset + end,
                     "command": command,
+                    **({"is_final_assistant": True} if is_final else {}),
                     **({"command_key": record["command_key"], "command_status": record["status"]} if record else {}),
                     **({"async_link": record["async_link"]} if record and record.get("async_link") else {}),
                 })
@@ -254,27 +295,37 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         latest["capture_state"] = "latest_at_capture"
         latest["superseded_event_ids"] = [r["source_event_id"] for r in runs[1:]]
         latest["pinned"] = bool(latest["verification_check"])
+        if latest["verification_check"] and latest["status"] == "passed":
+            later_edited = sorted({
+                path for seq, paths in file_edits if seq > latest["source_sequence_number"] for path in paths
+            })
+            if later_edited:
+                latest["stale_after_edit"] = True
+                latest["edited_after_check"] = later_edited[:10]
         latest_by_key[key] = latest
         latest_checks.append(latest)
 
-    passing_pytest = sorted(
-        (
-            (run, parse_check_command(run["normalized_command"], run["cwd"]))
-            for runs in command_runs.values()
-            for run in runs
-            if run["verification_check"] and run["status"] == "passed" and run["check_family"] == "pytest"
-        ),
-        key=lambda pair: (pair[0]["source_sequence_number"], pair[0]["source_event_id"]),
-        reverse=True,
-    )
+    passing_by_family: dict[str, list[tuple[dict[str, Any], Any]]] = defaultdict(list)
+    for runs in command_runs.values():
+        for run in runs:
+            fam = run.get("check_family")
+            if run["verification_check"] and run["status"] == "passed" and fam:
+                passing_by_family[fam].append((run, parse_check_command(run["normalized_command"], run["cwd"])))
+    for fam in passing_by_family:
+        passing_by_family[fam].sort(
+            key=lambda pair: (pair[0]["source_sequence_number"], pair[0]["source_event_id"]),
+            reverse=True,
+        )
+
     for latest in latest_checks:
-        if not latest["verification_check"] or latest["status"] != "failed" or latest["check_family"] != "pytest":
+        fam = latest.get("check_family")
+        if not latest["verification_check"] or latest["status"] != "failed" or not fam:
             continue
         ident = parse_check_command(latest["normalized_command"], latest["cwd"])
         covering = next(
             (
                 run
-                for run, later_id in passing_pytest
+                for run, later_id in passing_by_family.get(fam, ())
                 if run["source_sequence_number"] > latest["source_sequence_number"]
                 and covers_check(later_id, ident)
             ),
@@ -305,6 +356,7 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
     if unattributed:
         limitations.append(f"{unattributed} command result(s) had no command identity.")
 
+    edited_files = sorted({p for _, paths in file_edits for p in paths})
     return {
         "scanned_events": len(ordered),
         "reviewed_events": min(eligible, MAX_RECENT_EVENTS),
@@ -317,5 +369,6 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         "latest_checks": sorted(latest_checks, key=lambda r: (r["source_sequence_number"], r["source_event_id"])),
         "timeline": timeline.to_dict(),
         "spans": spans,
+        "edited_files": edited_files,
         "limitations": limitations,
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ _EXIT_PATTERNS = (
     re.compile(r"(?:exit|exited with)\s+code\s*[:=]?\s*(-?\d+)", re.I),
     re.compile(r"process exited with code\s+(-?\d+)", re.I),
 )
+_PATCH_FILE = re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$", re.M)
+_SHELL_TOOLS = frozenset({"exec_command", "shell", "shell_command", "local_shell_call", "container.exec"})
 
 
 def codex_sessions_dir(home: str | Path | None = None) -> Path:
@@ -74,11 +77,29 @@ def _js_prop(raw: str, key: str) -> str | None:
     return lit[1:-1].replace("\\'", "'").replace("\\n", "\n").strip() or None
 
 
-def _parse_tool_input(raw: Any) -> tuple[str | None, str | None]:
+def _cmd_from_argv(argv: Any) -> str | None:
+    if isinstance(argv, str):
+        return argv.strip() or None
+    if isinstance(argv, list) and argv:
+        parts = [str(x) for x in argv if x is not None]
+        if len(parts) >= 3 and parts[0].rsplit("/", 1)[-1] in {"bash", "sh", "zsh"} and parts[1] in {"-c", "-lc"}:
+            return parts[2].strip() or None
+        return shlex.join(parts).strip() or None
+    return None
+
+
+def _parse_tool_input(raw: Any) -> tuple[str | None, str | None, list[str]]:
     if isinstance(raw, dict):
-        cmd = str(raw.get("cmd") or raw.get("command") or "").strip() or None
+        cmd = _cmd_from_argv(raw.get("cmd") or raw.get("command"))
         cwd = str(raw.get("workdir") or raw.get("cwd") or "").strip() or None
-        return cmd, cwd
+        edited: list[str] = []
+        for k in ("patch", "input"):
+            if isinstance(raw.get(k), str):
+                edited.extend(_PATCH_FILE.findall(raw[k]))
+        for k in ("path", "file_path"):
+            if isinstance(raw.get(k), str) and raw[k].strip():
+                edited.append(raw[k].strip())
+        return cmd, cwd, list(dict.fromkeys(edited))
     text = str(raw or "")
     try:
         loaded = json.loads(text)
@@ -86,7 +107,12 @@ def _parse_tool_input(raw: Any) -> tuple[str | None, str | None]:
         loaded = None
     if isinstance(loaded, dict):
         return _parse_tool_input(loaded)
-    return _js_prop(text, "cmd") or _js_prop(text, "command"), _js_prop(text, "workdir") or _js_prop(text, "cwd")
+    edited = _PATCH_FILE.findall(text)
+    return (
+        _js_prop(text, "cmd") or _js_prop(text, "command"),
+        _js_prop(text, "workdir") or _js_prop(text, "cwd"),
+        list(dict.fromkeys(edited)),
+    )
 
 
 def _infer_exit(output: str) -> int | None:
@@ -162,7 +188,11 @@ def parse_codex_file(path: Path) -> SessionTranscript | None:
                 role = str(payload.get("role") or "assistant").strip().lower()
                 text = _extract_text(payload.get("content"))
                 if text:
-                    ev_type = "user_request" if role == "user" else "assistant_update" if role == "assistant" else "runtime_instruction"
+                    ev_type = (
+                        "user_request" if role == "user"
+                        else "assistant_update" if role == "assistant"
+                        else "runtime_instruction"
+                    )
                     events.append(SessionEvent(
                         event_id=str(payload.get("id") or f"msg:{line_no}"),
                         sequence_number=line_no,
@@ -171,13 +201,38 @@ def parse_codex_file(path: Path) -> SessionTranscript | None:
                         content=text,
                         occurred_at=ts,
                     ))
+            elif ptype == "local_shell_call":
+                call_id = str(payload.get("call_id") or payload.get("id") or line_no)
+                action = payload.get("action") if isinstance(payload.get("action"), dict) else {}
+                cmd = _cmd_from_argv(action.get("command"))
+                t_cwd = str(action.get("working_directory") or cwd or "").strip() or None
+                tool_calls[call_id] = {"name": "local_shell_call", "command": cmd, "cwd": t_cwd, "cmd_like": True}
+                events.append(SessionEvent(
+                    event_id=f"{call_id}:call",
+                    sequence_number=line_no,
+                    event_type="command_call",
+                    role="assistant",
+                    content=cmd or "",
+                    occurred_at=ts,
+                    payload={"call_id": call_id, "tool_name": "local_shell_call", "command": cmd, "cwd": t_cwd, "input": action},
+                ))
             elif ptype in {"custom_tool_call", "function_call"}:
                 call_id = str(payload.get("call_id") or payload.get("id") or line_no)
                 name = str(payload.get("name") or "tool").strip()
                 raw_in = payload.get("input") or payload.get("arguments") or ""
-                cmd, t_cwd = _parse_tool_input(raw_in)
-                cmd_like = name in {"exec", "exec_command", "shell"}
-                tool_calls[call_id] = {"name": name, "command": cmd, "cwd": t_cwd or cwd}
+                cmd, t_cwd, edited = _parse_tool_input(raw_in)
+                # Codex JS REPL `exec` without a `cmd`/`command` property is a JS snippet, not an unattributed shell call.
+                cmd_like = (name in _SHELL_TOOLS) or (name == "exec" and cmd is not None)
+                tool_calls[call_id] = {"name": name, "command": cmd, "cwd": t_cwd or cwd, "cmd_like": cmd_like}
+                ev_payload: dict[str, Any] = {
+                    "call_id": call_id,
+                    "tool_name": name,
+                    "command": cmd,
+                    "cwd": t_cwd or cwd,
+                    "input": raw_in if isinstance(raw_in, (str, dict)) else str(raw_in),
+                }
+                if edited and name in {"apply_patch", "write_file", "edit_file", "exec"}:
+                    ev_payload["edited_paths"] = edited
                 events.append(SessionEvent(
                     event_id=f"{call_id}:call",
                     sequence_number=line_no,
@@ -185,20 +240,14 @@ def parse_codex_file(path: Path) -> SessionTranscript | None:
                     role="assistant",
                     content=cmd or "",
                     occurred_at=ts,
-                    payload={
-                        "call_id": call_id,
-                        "tool_name": name,
-                        "command": cmd,
-                        "cwd": t_cwd or cwd,
-                        "input": raw_in if isinstance(raw_in, (str, dict)) else str(raw_in),
-                    },
+                    payload=ev_payload,
                 ))
-            elif ptype in {"custom_tool_call_output", "function_call_output"}:
+            elif ptype in {"custom_tool_call_output", "function_call_output", "local_shell_call_output"}:
                 call_id = str(payload.get("call_id") or payload.get("id") or line_no)
                 call = tool_calls.get(call_id, {})
                 out = _extract_text(payload.get("output"))
                 exit_code = _infer_exit(out)
-                cmd_like = call.get("name") in {"exec", "exec_command", "shell"}
+                cmd_like = bool(call.get("cmd_like")) or ptype == "local_shell_call_output"
                 events.append(SessionEvent(
                     event_id=f"{call_id}:result",
                     sequence_number=line_no,

@@ -1,10 +1,18 @@
-# DaemonState v2
+<p align="center">
+  <img src="frontend/public/favicon.svg" width="56" height="56" alt="DaemonState">
+</p>
 
-**Zero-LLM deterministic session state compiler & MCP server for Claude Code, Codex, OpenCode, and Cursor — in `<3,600` lines of Python, `<25 ms` per handoff, and hidden Git refs.**
+<h1 align="center">DaemonState v2</h1>
 
-[![CI](https://github.com/Darshan174/DaemonState/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB)](pyproject.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+<p align="center">
+  Zero-LLM deterministic session state compiler, lifecycle hooks &amp; read-only MCP server for Claude Code, Codex, OpenCode, and Cursor — in <code>&lt;4,900</code> lines of Python, <code>&lt;20 ms</code> per handoff, and hidden Git refs.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Darshan174/DaemonState/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Darshan174/DaemonState/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB"></a>
+</p>
 
 <!-- TODO: Replace with 45-second split-screen terminal demo GIF/MP4 (Claude Code -> DaemonState MCP -> Codex/Cursor) -->
 > **[45-second split-screen demo placeholder — `daemonstate handoff` + MCP linking delayed `pytest` polls, rejecting piped exit-0 masks, and preserving Event #1 constraints in 20 ms]**
@@ -34,15 +42,15 @@ flowchart LR
         R3 --> R4["Fresh Agent:<br/>sees stale 'running', trusts piped exit=0,<br/>drops Event #1 constraints"]
     end
 
-    subgraph DS["DaemonState v2 (0 LLM calls, ~20 ms, <3,600 LOC)"]
+    subgraph DS["DaemonState v2 (0 LLM calls, ~15 ms, <4,900 LOC)"]
         direction LR
-        P["Local Log Parsers<br/>Claude · Codex · OpenCode"] --> AL["AsyncResultLinker<br/>(cell_id / session_id / bash_id<br/>+ cell->PTY handoff)"]
-        AL --> CO["CheckIdentity + CheckOutcomes<br/>(strips tail/tee, rejects piped exit=0,<br/>monotonic scope supersession)"]
-        AL --> TL["SessionTimeline<br/>(scans 100% of capture;<br/>pins Event #1 constraints)"]
-        CO --> RRF["4-Way RRF + Safety Gate<br/>(35% intent + 30% recency<br/>+ SHA-256 locators + secret/injection block)"]
+        P["Local Log Parsers<br/>Claude · Codex · OpenCode · Cursor"] --> AL["AsyncResultLinker<br/>(cell_id / session_id / bash_id / task_id<br/>+ cell->PTY handoff)"]
+        AL --> CO["CheckIdentity + CheckOutcomes<br/>(strips tail/tee, rejects piped exit=0,<br/>6-runner supersession + stale-after-edit)"]
+        AL --> TL["SessionTimeline<br/>(scans 100% of capture;<br/>pins Event #1 + mid-session rules)"]
+        CO --> RRF["4-Way RRF + Safety Gate<br/>(pins first/last turns + constraints<br/>+ SHA-256 locators + omitted-event index)"]
         TL --> RRF
-        RM["Git Status + AST Symbol Map"] --> OUT
-        RRF --> OUT["4K Handoff Pack<br/>Hidden Git Ref · CLI · Read-Only MCP"]
+        RM["Live Git Drift + Diff Stat + AST Map"] --> OUT
+        RRF --> OUT["4K Handoff Pack<br/>Hidden Git Refs · PreCompact Hooks · MCP Drill-Down"]
     end
 ```
 
@@ -58,22 +66,28 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/daemonstate handoff --repo /path/to/your/repo --copy
 ```
 
-### Connect to Claude Code, Codex, or Cursor via MCP
+### Connect via MCP & Zero-Touch Compaction Hooks
 
-Run `daemonstate init --write-mcp` inside your repo (or add directly):
+Run `daemonstate init --write-mcp --install-hooks` inside your repo (or wire directly):
 
 ```bash
-# Claude Code
-claude mcp add daemonstate -- /path/to/.venv/bin/daemonstate mcp
+# Automatic PreCompact checkpoint + SessionStart verified injection (Claude Code)
+.venv/bin/daemonstate install-hooks
 
-# Codex CLI
+# Diagnose harnesses, hooks, MCP config, and live compile speed
+.venv/bin/daemonstate doctor
+
+# Claude Code / Codex CLI MCP registration
+claude mcp add daemonstate -- /path/to/.venv/bin/daemonstate mcp
 codex mcp add daemonstate -- /path/to/.venv/bin/daemonstate mcp
 ```
 
 Read-only MCP tools exposed in [`src/daemonstate/mcp_server.py`](src/daemonstate/mcp_server.py):
-- `get_session_context` — compiles the verified 4K handoff pack from the newest local session in the repo (or falls back to the latest hidden Git-ref checkpoint).
-- `get_latest_checks` — returns linked async + piped verification states with monotonic supersession.
+- `get_session_context` — compiles the verified 4K handoff pack from the newest local Claude Code, Codex, OpenCode, or Cursor session (chaining unresolved failures & constraints from prior branch checkpoints), with stale-check & worktree drift warnings and an omitted-history index.
+- `get_latest_checks` — returns linked async + piped verification states with 6-runner supersession (`pytest`, `vitest`, `jest`, `ruff`, `cargo`, `go`) and stale-after-edit flags.
 - `get_pinned_constraints` — returns every user request & explicit constraint across 100% of the capture.
+- `search_session` — zero-LLM BM25 + literal search across 100% of the local transcript (including omitted history) with secret/injection gating.
+- `get_event_excerpt` — paginated character-offset drill-down into any specific omitted `event_id` or full traceback.
 - `list_checkpoints` — lists immutable hidden Git-ref checkpoints (`refs/daemonstate/checkpoints/*`).
 
 **Security boundary:** No MCP tool edits files, runs shell commands, or pushes commits.
@@ -86,11 +100,11 @@ Run `python scripts/bench_handoff.py` on any fresh clone:
 
 | Failure Mode (Events) | Naive Last-8K Tail (Checks / Constraint / Safety) | DaemonState v2 4K (Checks / Constraint / Safety) | Latency (ms) | Tokens |
 | --- | --- | --- | ---: | ---: |
-| Delayed Codex exec -> wait(cell_id) failure (600) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 24.7 ms | 3,962 |
-| Cell -> PTY session handoff + stale re-poll (409) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 16.2 ms | 3,936 |
-| Piped `pytest \| tail -50` exit_code=0 mask (452) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 18.1 ms | 3,968 |
-| Monotonic pytest scope supersession + ruff fail (384) | 2/2 + stale fail · FAIL · PASS | **2/2 · PASS · PASS** | 15.5 ms | 3,949 |
-| 5,203-event marathon + injection & secret gate (5,203) | 1/1 · FAIL · FAIL | **1/1 · PASS · PASS** | 205.6 ms | 3,976 |
+| Delayed Codex exec -> wait(cell_id) failure (600) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 18.8 ms | 3,949 |
+| Cell -> PTY session handoff + stale re-poll (409) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 12.3 ms | 3,923 |
+| Piped `pytest \| tail -50` exit_code=0 mask (452) | 0/1 · FAIL · PASS | **1/1 · PASS · PASS** | 14.4 ms | 3,955 |
+| Monotonic pytest scope supersession + ruff fail (384) | 2/2 + stale fail · FAIL · PASS | **2/2 · PASS · PASS** | 13.0 ms | 3,936 |
+| 5,203-event marathon + injection & secret gate (5,203) | 1/1 · FAIL · FAIL | **1/1 · PASS · PASS** | 158.1 ms | 3,963 |
 
 45-second demo trace (`python scripts/bench_handoff.py --case async_handoff_demo`):
 > Naive tail: `0/2 checks, Event #1 LOST` → DaemonState v2: **`2/2 checks, Event #1 KEPT, 1 async poll linked in 20.0 ms`**
@@ -106,24 +120,26 @@ Full reports and methodology live in [`docs/benchmarks/`](docs/benchmarks/README
 
 ---
 
-## Codebase Map (Enforced 400-Line File & 4,000-LOC Ratchet)
+## Codebase Map (Enforced 400-Line File & 5,000-LOC Ratchet)
 
 Every source module is strictly `<= 400` lines (`python scripts/check_max_lines.py` runs in CI):
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
-| [`src/daemonstate/async_linker.py`](src/daemonstate/async_linker.py) | 300 | Binds `wait(cell_id)`, `write_stdin(session_id)`, `BashOutput(bash_id)`, cell→PTY handoffs, wrapped JS polls; fails closed on `Promise.all` / handle collisions. |
-| [`src/daemonstate/check_identity.py`](src/daemonstate/check_identity.py) | 264 | Strips `2>&1 \| tail / head / tee`; conservative monotonic pytest-scope supersession (`covers_check`). |
+| [`src/daemonstate/async_linker.py`](src/daemonstate/async_linker.py) | 333 | Binds `wait(cell_id)`, `write_stdin(session_id)`, `BashOutput(bash_id)`, `TaskOutput(task_id)`, cell→PTY handoffs, wrapped JS polls; fails closed on `Promise.all` / handle collisions. |
+| [`src/daemonstate/check_identity.py`](src/daemonstate/check_identity.py) | 392 | Strips `2>&1 \| tail / head / tee`; conservative monotonic scope supersession (`covers_check`) across `pytest`, `vitest`, `jest`, `ruff`, `cargo`, and `go`. |
 | [`src/daemonstate/check_outcomes.py`](src/daemonstate/check_outcomes.py) | 162 | Refuses piped `exit_code=0`; line-anchored parsers for `pytest`, `ruff`, `vitest`, `jest`, `swift`, `tsc`, `cargo`, `go`, `npm`. |
 | [`src/daemonstate/timeline.py`](src/daemonstate/timeline.py) | 229 | Full-capture timeline scanning 100% of events so Event #1 requests & constraints survive past 5,000 events. |
-| [`src/daemonstate/analyzer.py`](src/daemonstate/analyzer.py) | 321 | Single chronological pass: check state, supersession, SHA-256 char-offset span extraction, safety gates. |
-| [`src/daemonstate/ranking.py`](src/daemonstate/ranking.py) | 175 | Literal deduplication, 35% intent pin, 30% recency reserve, 4-way RRF selection. |
-| [`src/daemonstate/repo_map.py`](src/daemonstate/repo_map.py) | 149 | Live Git branch/HEAD/dirty status + stdlib AST/regex symbol map of touched & referenced files. |
+| [`src/daemonstate/analyzer.py`](src/daemonstate/analyzer.py) | 374 | Single chronological pass: check state, multi-runner supersession, check staleness after edits, final-turn preservation, SHA-256 spans, fast safety gates. |
+| [`src/daemonstate/ranking.py`](src/daemonstate/ranking.py) | 177 | Literal deduplication, first/last turn + constraint pinning, 30% recency reserve, 4-way RRF selection. |
+| [`src/daemonstate/repo_map.py`](src/daemonstate/repo_map.py) | 202 | Live Git branch/HEAD/`diff --stat`/recent commits, worktree & branch drift warnings, and stdlib AST/regex symbol map. |
 | [`src/daemonstate/git_store.py`](src/daemonstate/git_store.py) | 159 | Immutable JSON checkpoints stored in hidden Git refs (`refs/daemonstate/checkpoints/<branch>/*`). |
-| [`src/daemonstate/parsers/`](src/daemonstate/parsers/__init__.py) | 842 | Universal worktree + multi-profile local parsers for Claude Code JSONL, Codex rollout JSONL, and OpenCode SQLite. |
-| [`src/daemonstate/compiler.py`](src/daemonstate/compiler.py) | 206 | Pure `compile_handoff()` assembling budget-enforced Markdown + structured JSON manifest. |
-| [`src/daemonstate/mcp_server.py`](src/daemonstate/mcp_server.py) | 219 | Read-only stdio MCP server. |
-| [`src/daemonstate/cli.py`](src/daemonstate/cli.py) | 290 | `init`, `handoff`, `status`, `checkpoints`, `mcp`. |
+| [`src/daemonstate/parsers/`](src/daemonstate/parsers/__init__.py) | 1,171 | Universal worktree + multi-profile local parsers for Claude Code, Codex (incl. `local_shell_call` / `apply_patch`), OpenCode SQLite, and Cursor JSONL. |
+| [`src/daemonstate/search.py`](src/daemonstate/search.py) | 159 | Progressive disclosure: zero-LLM 100%-capture BM25 search and paginated char-offset `event_id` drill-down with safety gating. |
+| [`src/daemonstate/hooks.py`](src/daemonstate/hooks.py) | 264 | Idempotent Claude Code `PreCompact` / `SessionStart` lifecycle hooks and `daemonstate doctor` diagnostics. |
+| [`src/daemonstate/compiler.py`](src/daemonstate/compiler.py) | 326 | Pure `compile_handoff()` with branch checkpoint chaining, omitted-history index, safe dynamic fencing, and budget enforcement. |
+| [`src/daemonstate/mcp_server.py`](src/daemonstate/mcp_server.py) | 292 | 6-tool read-only stdio MCP server (handoff, checks, constraints, search, excerpt drill-down, checkpoints). |
+| [`src/daemonstate/cli.py`](src/daemonstate/cli.py) | 378 | `init`, `handoff`, `status`, `checkpoints`, `search`, `install-hooks`, `hook`, `doctor`, `mcp`. |
 
 ---
 

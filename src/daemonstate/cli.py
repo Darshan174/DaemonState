@@ -1,4 +1,4 @@
-"""DaemonState v2 CLI: init, handoff, status, checkpoints, mcp."""
+"""DaemonState v2 CLI: init, handoff, status, checkpoints, search, install-hooks, hook, doctor, mcp."""
 
 from __future__ import annotations
 
@@ -19,10 +19,13 @@ from daemonstate.git_store import (
     resolve_git_root,
     save_checkpoint,
 )
+from daemonstate.hooks import install_hooks, run_doctor, run_hook
 from daemonstate.models import SessionTranscript
-from daemonstate.parsers import discover_latest_session, discover_sessions
+from daemonstate.parsers import ALL_PROVIDERS, discover_latest_session, discover_sessions
 from daemonstate.parsers.claude import parse_claude_file
 from daemonstate.parsers.codex import parse_codex_file
+from daemonstate.parsers.cursor import parse_cursor_file
+from daemonstate.search import search_transcript
 
 
 def _copy_to_clipboard(text: str) -> bool:
@@ -48,7 +51,8 @@ def _load_explicit_file(path_str: str, provider: str | None) -> SessionTranscrip
     parsers = (
         [parse_claude_file] if provider == "claude"
         else [parse_codex_file] if provider == "codex"
-        else [parse_codex_file, parse_claude_file]
+        else [parse_cursor_file] if provider == "cursor"
+        else [parse_codex_file, parse_claude_file, parse_cursor_file]
     )
     for parser in parsers:
         parsed = parser(path)
@@ -82,11 +86,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         wrote_mcp = str(mcp_path)
 
+    hooks_info = install_hooks(root, scope="project") if args.install_hooks else None
     payload = {
         "repo_root": str(root),
         "discovered_sessions": len(sessions),
         "mcp_config": {"mcpServers": {"daemonstate": mcp_entry}},
         "wrote_mcp_json": wrote_mcp,
+        "hooks": hooks_info,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -98,8 +104,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"  - [{s.provider}] {s.session_id} ({len(s.events)} events, updated {s.updated_at or 'unknown'})")
     if wrote_mcp:
         print(f"\nWrote MCP config: {wrote_mcp}")
-    else:
-        print("\nConnect via MCP (or pass --write-mcp to write .mcp.json):")
+    if hooks_info:
+        print(f"Installed Claude hooks: {hooks_info['settings_path']}")
+    if not wrote_mcp:
+        print("\nConnect via MCP (or pass --write-mcp --install-hooks):")
         print(f"  Claude Code: claude mcp add -s user daemonstate -- {mcp_entry['command']} {' '.join(mcp_entry['args'])}")
         print(f"  Codex CLI:   codex mcp add daemonstate -- {mcp_entry['command']} {' '.join(mcp_entry['args'])}")
     print("\nCompile a handoff right now:\n  daemonstate handoff --copy")
@@ -114,14 +122,22 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         providers = (args.provider,) if args.provider else None
         transcript = discover_latest_session(root, providers=providers, all_repos=bool(args.all_repos))
         if transcript is None:
-            print(f"No local Claude Code, Codex, or OpenCode session found for {root}.", file=sys.stderr)
+            print(f"No local Claude Code, Codex, OpenCode, or Cursor session found for {root}.", file=sys.stderr)
             return 1
+
+    prior = None
+    if not args.no_chain:
+        try:
+            prior = load_checkpoint(root)
+        except GitStoreError:
+            prior = None
 
     pack = compile_handoff(
         transcript,
         repo_path=root,
         token_budget=args.budget,
         include_repo_map=not args.no_repo_map,
+        prior_checkpoint=prior,
     )
 
     saved_ref: dict[str, str] | None = None
@@ -175,13 +191,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "repo_root": str(root),
             "branch": branch,
             "sessions": [
-                {
-                    "provider": s.provider,
-                    "session_id": s.session_id,
-                    "cwd": s.cwd,
-                    "events": len(s.events),
-                    "updated_at": s.updated_at,
-                }
+                {"provider": s.provider, "session_id": s.session_id, "cwd": s.cwd, "events": len(s.events), "updated_at": s.updated_at}
                 for s in sessions
             ],
             "checkpoints": saved,
@@ -192,9 +202,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Repo:   {scope_label} (branch: {branch})")
     print(f"Local sessions ({len(sessions)}):")
     for s in sessions:
-        wt_tag = ""
-        if s.cwd and Path(s.cwd).expanduser() != root:
-            wt_tag = f" · cwd:{Path(s.cwd).name}"
+        wt_tag = f" · cwd:{Path(s.cwd).name}" if s.cwd and Path(s.cwd).expanduser() != root else ""
         print(f"  - [{s.provider}] {s.session_id} · {len(s.events)} events · {s.updated_at or 'unknown'}{wt_tag}")
     print(f"Saved Git-ref checkpoints ({len(saved)}):")
     for cp in saved:
@@ -223,6 +231,59 @@ def cmd_checkpoints(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_search(args: argparse.Namespace) -> int:
+    root = _repo_root(args.repo)
+    providers = (args.provider,) if args.provider else None
+    transcript = discover_latest_session(root, providers=providers, all_repos=bool(args.all_repos))
+    if transcript is None:
+        print(f"No local session found for {root}.", file=sys.stderr)
+        return 1
+    res = search_transcript(transcript, args.query, limit=args.limit)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"Matches for {args.query!r} in {transcript.provider}:{transcript.session_id} ({res['total_matches']} total):")
+    for item in res["results"]:
+        snippet = " ".join(item["excerpt"].split())[:140]
+        print(f"  - #{item['sequence_number']} [{item['event_id']}] ({item['event_type']}): {snippet}")
+    return 0
+
+
+def cmd_install_hooks(args: argparse.Namespace) -> int:
+    info = install_hooks(_repo_root(args.repo), scope=args.scope)
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+    state = "Installed" if info["changed"] else "Already installed"
+    print(f"{state} Claude Code hooks ({', '.join(info['active_hooks'])}) in {info['settings_path']}")
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    result = run_hook(args.event, repo_path=args.repo)
+    if result:
+        print(json.dumps(result))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(_repo_root(args.repo))
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"DaemonState Doctor · {report['repo_root']}")
+    print(f"  Git repo:        {'ok' if report['git_ok'] else 'no'} (branch: {report['branch'] or 'n/a'})")
+    detected = [name for name, info in report["harnesses"].items() if info["detected"]]
+    print(f"  Harnesses found: {', '.join(detected) or 'none'}")
+    print(f"  Repo sessions:   {report['sessions_discovered']} ({report['sessions_by_provider']}) in {report['discover_ms']}ms")
+    if report["compile_ms"] is not None:
+        print(f"  Live compile:    {report['compile_ms']}ms (0 LLM calls)")
+    print(f"  Git checkpoints: {report['checkpoints_saved']} saved")
+    print(f"  .mcp.json:       {'configured' if report['mcp_json_configured'] else 'not configured (run daemonstate init --write-mcp)'}")
+    print(f"  Claude hooks:    {'configured' if report['claude_hooks_configured'] else 'not configured (run daemonstate install-hooks)'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="daemonstate",
@@ -230,28 +291,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="Inspect repo sessions and print/write MCP config.")
-    p_init.add_argument("--repo", default=".", help="Repository path (default '.')")
-    p_init.add_argument("--write-mcp", action="store_true", help="Write/update .mcp.json in repo root")
+    p_init = sub.add_parser("init", help="Inspect repo sessions and print/write MCP & hook config.")
+    p_init.add_argument("--repo", default=".")
+    p_init.add_argument("--write-mcp", action="store_true")
+    p_init.add_argument("--install-hooks", action="store_true")
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
     p_ho = sub.add_parser("handoff", help="Compile a deterministic handoff pack from the latest session.")
     p_ho.add_argument("--repo", default=".")
-    p_ho.add_argument("--all", dest="all_repos", action="store_true", help="Pick newest session across all repos")
-    p_ho.add_argument("--from", dest="provider", choices=["claude", "codex", "opencode"], default=None)
-    p_ho.add_argument("--session-file", default=None, help="Explicit JSONL transcript file to compile")
+    p_ho.add_argument("--all", dest="all_repos", action="store_true")
+    p_ho.add_argument("--from", dest="provider", choices=list(ALL_PROVIDERS), default=None)
+    p_ho.add_argument("--session-file", default=None)
     p_ho.add_argument("--budget", type=int, default=DEFAULT_TOKEN_BUDGET)
-    p_ho.add_argument("--out", default=None, help="Write markdown brief to path")
-    p_ho.add_argument("--copy", action="store_true", help="Copy markdown brief to clipboard")
-    p_ho.add_argument("--no-save", action="store_true", help="Do not save a hidden Git-ref checkpoint")
-    p_ho.add_argument("--no-repo-map", action="store_true", help="Skip Git/AST symbol map")
+    p_ho.add_argument("--out", default=None)
+    p_ho.add_argument("--copy", action="store_true")
+    p_ho.add_argument("--no-save", action="store_true")
+    p_ho.add_argument("--no-repo-map", action="store_true")
+    p_ho.add_argument("--no-chain", action="store_true", help="Do not carry forward prior branch checkpoint state")
     p_ho.add_argument("--json", action="store_true")
     p_ho.set_defaults(func=cmd_handoff)
 
     p_st = sub.add_parser("status", help="Show discovered local sessions and Git-ref checkpoints.")
     p_st.add_argument("--repo", default=".")
-    p_st.add_argument("--all", dest="all_repos", action="store_true", help="Show newest sessions across all repos")
+    p_st.add_argument("--all", dest="all_repos", action="store_true")
     p_st.add_argument("--limit", type=int, default=10)
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
@@ -259,10 +322,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_cp = sub.add_parser("checkpoints", help="List or load hidden Git-ref checkpoints.")
     p_cp.add_argument("--repo", default=".")
     p_cp.add_argument("--branch", default=None)
-    p_cp.add_argument("--load", default=None, help="Load 'latest' or a full ref name")
+    p_cp.add_argument("--load", default=None)
     p_cp.add_argument("--limit", type=int, default=20)
     p_cp.add_argument("--json", action="store_true")
     p_cp.set_defaults(func=cmd_checkpoints)
+
+    p_sr = sub.add_parser("search", help="Search 100% of the latest local session transcript.")
+    p_sr.add_argument("query")
+    p_sr.add_argument("--repo", default=".")
+    p_sr.add_argument("--all", dest="all_repos", action="store_true")
+    p_sr.add_argument("--from", dest="provider", choices=list(ALL_PROVIDERS), default=None)
+    p_sr.add_argument("--limit", type=int, default=8)
+    p_sr.add_argument("--json", action="store_true")
+    p_sr.set_defaults(func=cmd_search)
+
+    p_ih = sub.add_parser("install-hooks", help="Idempotently install Claude Code PreCompact & SessionStart hooks.")
+    p_ih.add_argument("--repo", default=".")
+    p_ih.add_argument("--scope", choices=["project", "user"], default="project")
+    p_ih.add_argument("--json", action="store_true")
+    p_ih.set_defaults(func=cmd_install_hooks)
+
+    p_hk = sub.add_parser("hook", help="Internal lifecycle hook entrypoint (pre-compact | session-start).")
+    p_hk.add_argument("event", choices=["pre-compact", "session-start"])
+    p_hk.add_argument("--repo", default=None)
+    p_hk.set_defaults(func=cmd_hook)
+
+    p_doc = sub.add_parser("doctor", help="Diagnose harnesses, hooks, MCP config, and live compile speed.")
+    p_doc.add_argument("--repo", default=".")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_mcp = sub.add_parser("mcp", help="Run the read-only stdio MCP server.")
     p_mcp.set_defaults(func=lambda _args: _run_mcp())

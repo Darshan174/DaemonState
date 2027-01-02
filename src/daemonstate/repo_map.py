@@ -1,4 +1,4 @@
-"""Lightweight Git state and AST/symbol map for dirty and referenced files."""
+"""Lightweight Git state, diff stat, drift detection, and AST/symbol map."""
 
 from __future__ import annotations
 
@@ -84,25 +84,66 @@ def extract_symbols(path: Path, *, limit: int = 12) -> list[str]:
     return symbols
 
 
+def detect_drift(
+    repo_map: dict[str, Any],
+    *,
+    session_cwd: str | None = None,
+    session_branch: str | None = None,
+) -> list[str]:
+    """Compare live repo state against session origin to surface worktree/branch drift."""
+    warnings: list[str] = []
+    root = Path(repo_map["root"]).resolve()
+    if session_cwd:
+        try:
+            scwd = Path(session_cwd).expanduser().resolve()
+        except OSError:
+            scwd = None
+        if scwd is not None and scwd != root and root not in scwd.parents:
+            warnings.append(
+                f"Session ran in a different worktree/directory (`{scwd}`); uncommitted edits there are not in `{root}`."
+            )
+    cur_branch = repo_map.get("branch")
+    if session_branch and cur_branch and session_branch != cur_branch:
+        warnings.append(f"Branch changed since session: `{session_branch}` -> `{cur_branch}`.")
+    return warnings
+
+
 def build_repo_map(
     repo_path: Path,
     *,
     referenced_paths: list[str] | None = None,
+    session_cwd: str | None = None,
+    session_branch: str | None = None,
     max_files: int = 12,
 ) -> dict[str, Any]:
-    """Snapshot live Git branch/HEAD/dirty paths and touched-file symbols."""
+    """Snapshot live Git branch/HEAD/diff/commits/dirty paths and touched-file symbols."""
     root_str = _git(repo_path, "rev-parse", "--show-toplevel")
     root = Path(root_str) if root_str else repo_path.resolve()
-    branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
-    head = _git(root, "rev-parse", "--short=12", "HEAD")
-    raw_status = _git(root, "status", "--porcelain", strip=False) or ""
-
+    raw_v2 = _git(root, "status", "--porcelain=v2", "--branch", strip=False) or ""
+    branch: str | None = None
+    head: str | None = None
     dirty_files: list[str] = []
-    for line in raw_status.splitlines():
-        if len(line) >= 4:
-            rel = line[3:].strip().split(" -> ")[-1].strip('"')
+    for line in raw_v2.splitlines():
+        if line.startswith("# branch.head "):
+            val = line[len("# branch.head ") :].strip()
+            branch = "detached" if val == "(detached)" else val
+        elif line.startswith("# branch.oid "):
+            val = line[len("# branch.oid ") :].strip()
+            head = None if val == "(initial)" else val[:12]
+        elif line.startswith(("1 ", "2 ")):
+            rel = line.split("\t", 1)[0].rsplit(" ", 1)[-1].strip('"')
             if rel and rel not in dirty_files:
                 dirty_files.append(rel)
+        elif line.startswith("? "):
+            rel = line[2:].strip().strip('"')
+            if rel and rel not in dirty_files:
+                dirty_files.append(rel)
+    raw_diff_stat = _git(root, "diff", "--stat", "--no-color") if dirty_files else ""
+    raw_log = _git(root, "log", "-n", "5", "--oneline", "--no-decorate") or ""
+
+    diff_lines = [ln.strip() for ln in (raw_diff_stat or "").splitlines() if ln.strip()]
+    diff_stat = diff_lines[-1] if diff_lines else ""
+    recent_commits = [ln.strip() for ln in raw_log.splitlines() if ln.strip()][:5]
 
     candidates = list(dict.fromkeys([*dirty_files, *(referenced_paths or [])]))[:max_files]
     symbol_map: list[dict[str, Any]] = []
@@ -121,24 +162,36 @@ def build_repo_map(
             "symbols": symbols,
         })
 
-    return {
+    data: dict[str, Any] = {
         "root": str(root),
         "branch": branch,
         "head": head,
         "dirty_count": len(dirty_files),
         "dirty_files": dirty_files[:20],
+        "diff_stat": diff_stat,
+        "recent_commits": recent_commits,
         "symbol_map": symbol_map,
     }
+    data["drift_warnings"] = detect_drift(data, session_cwd=session_cwd, session_branch=session_branch)
+    return data
 
 
-def render_repo_map(repo_map: dict[str, Any] | None, *, max_chars: int = 1_600) -> str:
+def render_repo_map(repo_map: dict[str, Any] | None, *, max_chars: int = 1_800) -> str:
     if not repo_map:
         return ""
     lines = ["## Current repository state & touched symbols", ""]
     branch = repo_map.get("branch") or "detached"
     head = repo_map.get("head") or "unknown"
     dirty = repo_map.get("dirty_count", 0)
-    lines.append(f"- Git: branch `{branch}` @ `{head}` ({dirty} dirty path{'s' if dirty != 1 else ''})")
+    summary = f"- Git: branch `{branch}` @ `{head}` ({dirty} dirty path{'s' if dirty != 1 else ''})"
+    if repo_map.get("diff_stat"):
+        summary += f" · `{repo_map['diff_stat']}`"
+    lines.append(summary)
+    for warn in repo_map.get("drift_warnings") or []:
+        lines.append(f"- **Drift warning:** {warn}")
+    commits = repo_map.get("recent_commits") or []
+    if commits:
+        lines.append("- Recent commits: " + " | ".join(f"`{c[:72]}`" for c in commits[:3]))
     for entry in repo_map.get("symbol_map") or []:
         tag = "[modified] " if entry.get("dirty") else ""
         syms = ", ".join(f"`{s}`" for s in entry.get("symbols") or [])

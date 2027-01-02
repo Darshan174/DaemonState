@@ -16,6 +16,11 @@ _EXIT_PATTERNS = (
     re.compile(r"(?:exit|exited with)\s+code\s*[:=]?\s*(-?\d+)", re.I),
     re.compile(r"process exited with code\s+(-?\d+)", re.I),
 )
+_BACKGROUND_HINT = re.compile(
+    r"(?:running in (?:the )?background|process running with (?:session|bash|task) ID|<status>\s*(?:running|pending)\s*</status>)",
+    re.I,
+)
+_EDIT_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit"})
 
 
 def claude_project_dirs(home: str | Path | None = None) -> list[Path]:
@@ -192,7 +197,17 @@ def parse_claude_file(path: Path) -> SessionTranscript | None:
                         cmd = str(inp.get("command") or inp.get("cmd") or "").strip() or None
                         t_cwd = str(inp.get("cwd") or cwd or "").strip() or None
                         cmd_like = bool(cmd) or name.lower() in {"bash", "shell", "exec", "exec_command"}
+                        edited = (
+                            [str(inp[k]).strip() for k in ("file_path", "path", "notebook_path") if isinstance(inp.get(k), str) and inp[k].strip()]
+                            if name.lower() in _EDIT_TOOLS
+                            else []
+                        )
                         tool_calls[call_id] = {"name": name, "command": cmd, "cwd": t_cwd, "cmd_like": cmd_like}
+                        ev_payload: dict[str, Any] = {
+                            "call_id": call_id, "tool_name": name, "command": cmd, "cwd": t_cwd, "input": inp,
+                        }
+                        if edited:
+                            ev_payload["edited_paths"] = edited
                         events.append(SessionEvent(
                             event_id=f"{call_id}:call",
                             sequence_number=seq,
@@ -200,7 +215,7 @@ def parse_claude_file(path: Path) -> SessionTranscript | None:
                             role="assistant",
                             content=cmd or "",
                             occurred_at=ts,
-                            payload={"call_id": call_id, "tool_name": name, "command": cmd, "cwd": t_cwd, "input": inp},
+                            payload=ev_payload,
                         ))
                     elif btype == "tool_result":
                         call_id = str(block.get("tool_use_id") or block.get("id") or f"{line_no}:{idx}")
@@ -208,8 +223,12 @@ def parse_claude_file(path: Path) -> SessionTranscript | None:
                         out = _extract_tool_output(block.get("content"))
                         is_err = block.get("is_error") is True
                         exit_code = _infer_exit(out)
-                        if call.get("cmd_like") and exit_code is None:
+                        is_bg = bool(_BACKGROUND_HINT.search(out))
+                        if call.get("cmd_like") and exit_code is None and not is_bg:
                             exit_code = 1 if is_err else 0
+                        passed: bool | None = (
+                            None if is_bg else (exit_code == 0 if exit_code is not None else (False if is_err else None))
+                        )
                         events.append(SessionEvent(
                             event_id=f"{call_id}:result",
                             sequence_number=seq,
@@ -223,7 +242,7 @@ def parse_claude_file(path: Path) -> SessionTranscript | None:
                                 "command": call.get("command"),
                                 "cwd": call.get("cwd"),
                                 "exit_code": exit_code,
-                                "passed": exit_code == 0 if exit_code is not None else not is_err,
+                                "passed": passed,
                             },
                         ))
             text = _extract_text(content_obj)

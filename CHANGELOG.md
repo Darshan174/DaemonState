@@ -2,12 +2,39 @@
 
 ## 2.0.0 - 2027-01-02
 
+### Added
+
+- **Progressive disclosure over MCP & CLI (`src/daemonstate/search.py`):**
+  added `search_session` (100%-capture BM25 + literal search) and
+  `get_event_excerpt` (paginated character-offset drill-down) plus an
+  omitted-history event index in every handoff brief.
+- **Zero-touch lifecycle hooks & diagnostics (`src/daemonstate/hooks.py`):**
+  added idempotent `daemonstate install-hooks` (`PreCompact` auto-checkpoint +
+  `SessionStart` verified context injection), `daemonstate doctor`, and native
+  `.claude-plugin/` + `skills/handoff/SKILL.md` manifests.
+- **6-runner monotonic supersession (`src/daemonstate/check_identity.py`):**
+  extended conservative `covers_check` supersession from `pytest` to `vitest`,
+  `jest`, `ruff`, `cargo`, and `go`.
+- **Check staleness, Git drift, and branch chaining:** detects files edited
+  after a passing check (`passed (stale: files edited later)`), surfaces
+  worktree/branch drift warnings + `git diff --stat` + recent commits, and
+  carries unresolved failures & unrepeated constraints forward from prior
+  checkpoints on the same Git branch.
+- **Cursor local transcript parser (`src/daemonstate/parsers/cursor.py`):**
+  discovers and parses Cursor JSONL agent transcripts alongside Claude Code
+  (with `TaskOutput` async linking), Codex (with `local_shell_call`,
+  `apply_patch` edit extraction, and non-shell JS REPL handling), and OpenCode
+  (paired tool call/result events).
+
 ### Changed
 
 - **Replaced the legacy v1 server/database monolith on `main` with DaemonState v2**
-  (`src/daemonstate/`, `<3,600` LOC, single runtime dependency `mcp`, enforced
-  `<= 400`-line file & `4,000`-LOC source budget ratchet via
+  (`src/daemonstate/`, `<4,900` LOC, single runtime dependency `mcp`, enforced
+  `<= 400`-line file & `5,000`-LOC source budget ratchet via
   `scripts/check_max_lines.py`).
+- Optimized real-session safety & regex hot paths and consolidated Git status
+  calls (`~3×` faster on large real Codex transcripts; `12–19 ms` on synthetic
+  400–600 event benchmarks).
 - Replaced SQLite/PostgreSQL/Alembic checkpoint storage with immutable hidden
   Git-ref checkpoints (`refs/daemonstate/checkpoints/<branch>/*`) that travel
   cleanly across Git worktrees without dirtying `git status`.

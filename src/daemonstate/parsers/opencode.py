@@ -13,6 +13,7 @@ from typing import Any
 from daemonstate.models import SessionEvent, SessionTranscript
 
 _EXIT_PAT = re.compile(r'(?:"exit_code"\s*:\s*|(?:exit|exited with)\s+code\s*[:=]?\s*)(-?\d+)', re.I)
+_EDIT_TOOLS = frozenset({"edit", "write", "patch", "apply_patch", "multiedit"})
 
 
 def opencode_db_path(home: str | Path | None = None) -> Path:
@@ -91,7 +92,7 @@ def discover_opencode_sessions(
                 eid = str(row["part_id"] or f"part:{idx}")
 
                 if ptype in {"compaction", "summary"}:
-                    events.append(SessionEvent(eid, idx, "compaction_boundary", "system", occurred_at=ts))
+                    events.append(SessionEvent(eid, idx * 2, "compaction_boundary", "system", occurred_at=ts))
                     continue
                 if ptype in {"tool", "tool_use", "tool_result"}:
                     state = part.get("state") if isinstance(part.get("state"), dict) else {}
@@ -104,34 +105,49 @@ def discover_opencode_sessions(
                     status = str(state.get("status") or part.get("status") or "").lower()
                     is_res = bool(out) or status in {"completed", "error", "failed"}
                     cmd_like = bool(cmd) or name.lower() in {"bash", "shell", "exec", "exec_command"}
-                    match = _EXIT_PAT.search(out)
-                    exit_code = int(match.group(1)) if match else (
-                        (1 if status in {"error", "failed"} else 0) if (is_res and cmd_like) else None
+                    edited = (
+                        [str(inp[k]).strip() for k in ("filePath", "file_path", "path") if isinstance(inp.get(k), str) and inp[k].strip()]
+                        if name.lower() in _EDIT_TOOLS
+                        else []
                     )
-                    ev_type = (
-                        "command_result" if is_res and cmd_like
-                        else "tool_result" if is_res
-                        else "command_call" if cmd_like
-                        else "tool_call"
-                    )
-                    events.append(SessionEvent(
-                        event_id=eid,
-                        sequence_number=idx,
-                        event_type=ev_type,
-                        role="tool" if is_res else "assistant",
-                        content=out if is_res else (cmd or ""),
-                        occurred_at=ts,
-                        payload={
-                            "call_id": call_id, "tool_name": name, "command": cmd, "cwd": cwd,
-                            "exit_code": exit_code, "passed": exit_code == 0 if exit_code is not None else None,
-                            "status": status or None, "input": inp,
-                        },
-                    ))
+                    call_payload: dict[str, Any] = {
+                        "call_id": call_id, "tool_name": name, "command": cmd, "cwd": cwd, "input": inp,
+                    }
+                    if edited:
+                        call_payload["edited_paths"] = edited
+                    if inp or not is_res:
+                        events.append(SessionEvent(
+                            event_id=f"{eid}:call" if is_res else eid,
+                            sequence_number=idx * 2 - 1,
+                            event_type="command_call" if cmd_like else "tool_call",
+                            role="assistant",
+                            content=cmd or "",
+                            occurred_at=ts,
+                            payload=call_payload,
+                        ))
+                    if is_res:
+                        match = _EXIT_PAT.search(out)
+                        exit_code = int(match.group(1)) if match else (
+                            (1 if status in {"error", "failed"} else 0) if cmd_like else None
+                        )
+                        events.append(SessionEvent(
+                            event_id=eid,
+                            sequence_number=idx * 2,
+                            event_type="command_result" if cmd_like else "tool_result",
+                            role="tool",
+                            content=out,
+                            occurred_at=ts,
+                            payload={
+                                "call_id": call_id, "tool_name": name, "command": cmd, "cwd": cwd,
+                                "exit_code": exit_code, "passed": exit_code == 0 if exit_code is not None else None,
+                                "status": status or None, "input": inp,
+                            },
+                        ))
                     continue
                 body = _text(part)
                 if body:
                     ev_type = "user_request" if role == "user" else "assistant_update"
-                    events.append(SessionEvent(eid, idx, ev_type, role, body, occurred_at=ts))
+                    events.append(SessionEvent(eid, idx * 2, ev_type, role, body, occurred_at=ts))
             if events:
                 results.append(SessionTranscript(
                     provider="opencode",

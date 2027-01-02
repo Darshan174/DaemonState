@@ -111,10 +111,12 @@ def select_spans(
         return True
 
     users = sorted((s for s in kept if s["source_role"] == "user"), key=_chrono)
+    final_asst = [s for s in kept if s.get("is_final_assistant")]
     pinned = list(
         dict.fromkeys(
             s["id"]
             for s in ([users[0], users[-1]] if users else [])
+            + final_asst[:1]
             + [s for s in users if _CONSTRAINT_CUE.search(s["statement"])]
         )
     )
