@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "daemonstate hook session-start --format plain"
+      }
+    ],
+    "stop": [
+      {
+        "command": "daemonstate hook stop"
+      }
+    ]
+  }
+}

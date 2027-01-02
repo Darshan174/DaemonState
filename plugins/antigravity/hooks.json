@@ -1,0 +1,18 @@
+{
+  "daemonstate-continuity": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "daemonstate hook session-start --format antigravity",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "daemonstate hook stop --format antigravity",
+        "timeout": 5
+      }
+    ]
+  }
+}

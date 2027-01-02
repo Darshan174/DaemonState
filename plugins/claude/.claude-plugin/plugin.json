@@ -1,0 +1,12 @@
+{
+  "name": "daemonstate",
+  "version": "2.0.0",
+  "description": "Zero-LLM deterministic session state compiler, lifecycle hooks, skills, and read-only MCP server for coding-agent handoffs.",
+  "author": {
+    "name": "Darshan174"
+  },
+  "homepage": "https://www.daemonstate.com",
+  "repository": "https://github.com/Darshan174/DaemonState",
+  "license": "MIT",
+  "keywords": ["handoff", "compaction", "mcp", "claude-code", "codex", "opencode", "cursor", "antigravity", "zero-llm"]
+}

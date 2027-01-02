@@ -1,0 +1,9 @@
+{
+  "name": "daemonstate",
+  "version": "2.0.0",
+  "description": "Zero-LLM deterministic session state compiler, Antigravity protojson continuity hooks, always-on rule, skills, and read-only MCP server.",
+  "author": "Darshan174",
+  "homepage": "https://www.daemonstate.com",
+  "repository": "https://github.com/Darshan174/DaemonState",
+  "license": "MIT"
+}

@@ -118,6 +118,7 @@ benchmark_report.html
 .agents/hooks.json
 .claude/settings.json
 .cursor/hooks.json
+.cursor/mcp.json
 # scripts/backup.sh default output directory
 backups/
 *.dump

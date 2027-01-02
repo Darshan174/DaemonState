@@ -186,3 +186,38 @@ def load_recent_checkpoints(
             if len(loaded) >= limit:
                 break
     return loaded
+
+
+def prune_checkpoints(
+    repo_path: str | Path,
+    *,
+    branch: str | None = None,
+    keep: int = 10,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Delete old or session-specific hidden Git-ref checkpoints and refresh `latest`."""
+    root = resolve_git_root(repo_path)
+    target_branch = branch or current_branch(root)
+    slug = _safe_branch_slug(target_branch)
+    all_items = list_checkpoints(root, branch=target_branch, limit=500)
+    to_delete: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
+    for idx, item in enumerate(all_items):
+        if session_id is not None:
+            (to_delete if item.get("session_id") == session_id else remaining).append(item)
+        else:
+            (remaining if idx < max(0, keep) else to_delete).append(item)
+
+    deleted_refs: list[str] = []
+    for item in to_delete:
+        proc = _run_git(root, ["update-ref", "-d", item["ref"]])
+        if proc.returncode == 0:
+            deleted_refs.append(item["ref"])
+
+    latest_ref = f"{REF_PREFIX}/{slug}/latest"
+    if deleted_refs:
+        if remaining:
+            _run_git(root, ["update-ref", latest_ref, remaining[0]["blob_oid"]])
+        else:
+            _run_git(root, ["update-ref", "-d", latest_ref])
+    return {"branch": target_branch, "deleted": deleted_refs, "remaining": len(remaining)}

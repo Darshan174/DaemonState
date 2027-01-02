@@ -4,13 +4,13 @@
     "name": "Darshan174"
   },
   "metadata": {
-    "description": "Official DaemonState plugin for zero-LLM deterministic coding-agent handoffs."
+    "description": "Official DaemonState plugin marketplace for zero-LLM deterministic coding-agent handoffs."
   },
   "plugins": [
     {
       "name": "daemonstate",
-      "source": "./.claude-plugin",
-      "description": "Zero-LLM deterministic session state compiler, PreCompact/SessionStart hooks, and read-only MCP server.",
+      "source": "./plugins/claude",
+      "description": "Zero-LLM deterministic session state compiler, PreCompact/Stop/SessionStart hooks, skills, and read-only MCP server.",
       "version": "2.0.0"
     }
   ]

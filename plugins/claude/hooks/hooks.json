@@ -1,5 +1,5 @@
 {
-  "description": "Auto-checkpoint hidden Git refs before compaction and inject verified checks + Event #1 constraints on resume/compact.",
+  "description": "Auto-checkpoint hidden Git refs on PreCompact/Stop and inject verified state on SessionStart.",
   "hooks": {
     "PreCompact": [
       {
@@ -12,9 +12,20 @@
         ]
       }
     ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "daemonstate hook stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
-        "matcher": "compact|resume|clear",
+        "matcher": "startup|resume|compact|clear",
         "hooks": [
           {
             "type": "command",
