@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Iterable
 from datetime import datetime
@@ -22,8 +23,26 @@ from daemonstate.parsers.cursor import (
     path_to_cursor_slug,
 )
 from daemonstate.parsers.opencode import discover_opencode_sessions
+from daemonstate.timeline import authored_request
 
 ALL_PROVIDERS = ("claude", "codex", "opencode", "cursor", "antigravity")
+_RECAP_PROMPT = re.compile(
+    r"^\s*(?:what\s+(?:do\s+(?:you|u)\s+remember|did\s+we\s+(?:do|finish|work\s+on)|happened|was\s+the\s+last|is\s+(?:the\s+|our\s+)?(?:current\s+)?status)|"
+    r"(?:continue|pick\s+up|resume)\s+(?:where\s+we\s+left\s+off|from\s+(?:the\s+)?(?:last|previous)\s+session|the\s+session)?|"
+    r"where\s+did\s+we\s+leave\s+off|catch\s+me\s+up|recap\b|summarize\s+(?:the\s+)?(?:last|previous)\s+session|"
+    r"did\s+(?:you|u)\s+get\s+(?:the\s+)?(?:context|handoff)|are\s+(?:you|u)\s+resumed)\b",
+    re.I,
+)
+
+
+def is_recap_only_session(transcript: SessionTranscript) -> bool:
+    """True when a short chat only asked for a continuity recap and made no file edits."""
+    if any(e.event_type == "file_edit" for e in transcript.events):
+        return False
+    reqs = [r for e in transcript.events if (r := authored_request(e))]
+    if not reqs or len(reqs) > 2:
+        return False
+    return all(len(r) <= 220 and bool(_RECAP_PROMPT.match(r)) for r in reqs)
 
 
 def _norm_path(raw: str | Path) -> Path | None:
@@ -225,7 +244,7 @@ def discover_latest_session(
     sessions = discover_sessions(
         repo_path,
         providers=providers,
-        limit=1,
+        limit=5,
         all_repos=all_repos,
         claude_home=claude_home,
         codex_home=codex_home,
@@ -233,4 +252,7 @@ def discover_latest_session(
         cursor_home=cursor_home,
         antigravity_home=antigravity_home,
     )
+    for session in sessions:
+        if not is_recap_only_session(session):
+            return session
     return sessions[0] if sessions else None

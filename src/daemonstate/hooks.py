@@ -29,7 +29,7 @@ from daemonstate.git_store import (
     resolve_git_root,
     save_checkpoint,
 )
-from daemonstate.parsers import discover_latest_session
+from daemonstate.parsers import _ts_epoch, discover_latest_session, is_recap_only_session
 from daemonstate.parsers.antigravity import parse_antigravity_file
 from daemonstate.parsers.claude import parse_claude_file
 
@@ -271,6 +271,8 @@ def run_hook(
             transcript = discover_latest_session(root)
         if transcript is None:
             return {} if output_format == "antigravity" else {"ok": True, "action": "noop", "reason": "no_session"}
+        if is_recap_only_session(transcript):
+            return {} if output_format == "antigravity" else {"ok": True, "action": "skipped_recap_only"}
         try:
             priors = load_recent_checkpoints(root, limit=5, exclude_session_id=transcript.session_id)
         except GitStoreError:
@@ -291,10 +293,27 @@ def run_hook(
             pack_dict = load_checkpoint(root)
         except GitStoreError:
             pack_dict = None
-        if pack_dict is None:
-            transcript = discover_latest_session(root)
-            if transcript is not None:
-                pack_dict = compile_handoff(transcript, repo_path=root, token_budget=2_500).to_dict()
+        live = discover_latest_session(root)
+        if live is not None:
+            live_seq = max((e.sequence_number for e in live.events), default=0)
+            same_newer = (
+                pack_dict is not None
+                and pack_dict.get("session_id") == live.session_id
+                and live_seq > int(pack_dict.get("boundary_sequence") or 0)
+            )
+            diff_newer = (
+                pack_dict is not None
+                and pack_dict.get("session_id") != live.session_id
+                and _ts_epoch(live.updated_at) > _ts_epoch(str(pack_dict.get("saved_at_utc") or ""))
+            )
+            if pack_dict is None or same_newer or diff_newer:
+                try:
+                    priors = load_recent_checkpoints(root, limit=5, exclude_session_id=live.session_id)
+                except GitStoreError:
+                    priors = []
+                pack_dict = compile_handoff(
+                    live, repo_path=root, token_budget=2_500, prior_checkpoints=priors
+                ).to_dict()
         if pack_dict is None:
             return "" if output_format == "plain" else {}
         text = _compact_injection(pack_dict)

@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from daemonstate.compiler import compile_handoff
-from daemonstate.git_store import load_recent_checkpoints, save_checkpoint
+from daemonstate.git_store import load_checkpoint, load_recent_checkpoints, save_checkpoint
 from daemonstate.hooks import install_hooks, run_hook
 from daemonstate.models import SessionEvent, SessionTranscript
 from daemonstate.parsers import discover_sessions
@@ -272,3 +272,139 @@ def test_help_no_crash_and_chained_checks_and_latest_goal_and_pasted_reply_filte
     assert res["final_assistant"]["sequence_number"] == 5
     fams = {c["check_family"] for c in res["latest_checks"] if c.get("verification_check") and c["status"] == "passed"}
     assert {"ruff", "pytest"} <= fams
+
+
+def _init_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    return repo
+
+
+def test_recap_only_session_never_clobbers_latest_or_hijacks_discovery(tmp_path: Path, monkeypatch):
+    from daemonstate.parsers import discover_latest_session, is_recap_only_session
+
+    repo = _init_repo(tmp_path)
+    brain = tmp_path / "brain"
+
+    # Real coding session A (older timestamp, real edit + constraint)
+    sess_a = brain / "sess-real-001" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    sess_a.parent.mkdir(parents=True)
+    sess_a.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "created_at": "2027-01-02T10:00:00Z",
+                "content": f"<USER_REQUEST>\nFix {repo / 'app.py'}. Never break frontend/.\n</USER_REQUEST>",
+            }),
+            json.dumps({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": "2027-01-02T10:01:00Z", "content": "Fixed app.py and ran tests.",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": str(repo / "app.py")}}],
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    # Newer 1-turn recap-only probe session B (no file edits)
+    sess_b = brain / "sess-recap-002" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    sess_b.parent.mkdir(parents=True)
+    sess_b.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                "created_at": "2027-01-02T11:00:00Z",
+                "content": f"<USER_REQUEST>\nwhat do u remember from the previou session in {repo}\n</USER_REQUEST>",
+            }),
+            json.dumps({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "created_at": "2027-01-02T11:00:10Z",
+                "content": "Resumed: Continuing from sess-real-001.",
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(repo / "app.py")}}],
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    # Save session A as checkpoint first
+    res_a = run_hook("stop", repo_path=str(repo), stdin_payload={"cwd": str(repo), "transcriptPath": str(sess_a)}, output_format="claude")
+    assert res_a["action"] == "checkpoint_saved"
+
+    # Running Stop hook on recap-only session B must NOT overwrite latest
+    res_b = run_hook("stop", repo_path=str(repo), stdin_payload={"cwd": str(repo), "transcriptPath": str(sess_b)}, output_format="claude")
+    assert res_b["action"] == "skipped_recap_only"
+    assert load_checkpoint(repo)["session_id"] == "sess-real-001"
+
+    # discover_latest_session skips recap-only session B and returns session A
+    latest = discover_latest_session(repo, providers=("antigravity",), antigravity_home=tmp_path)
+    assert latest is not None and latest.session_id == "sess-real-001"
+
+    # As soon as session B gets a real edit, it is no longer recap-only
+    edited_b = SessionTranscript(
+        provider="antigravity",
+        session_id="sess-recap-002",
+        cwd=str(repo),
+        events=[
+            SessionEvent("u1", 1, "user_request", "user", "Continue where we left off."),
+            SessionEvent("e1", 2, "file_edit", "tool", "edited app.py", payload={"path": str(repo / "app.py")}),
+        ],
+    )
+    assert is_recap_only_session(edited_b) is False
+
+
+def test_session_start_recompiles_when_live_transcript_is_newer_than_checkpoint(tmp_path: Path, monkeypatch):
+    import daemonstate.hooks as hooks_mod
+
+    repo = _init_repo(tmp_path)
+    early = SessionTranscript(
+        provider="antigravity",
+        session_id="sess-live-001",
+        cwd=str(repo),
+        updated_at="2027-01-02T12:00:00Z",
+        events=[
+            SessionEvent("u1", 1, "user_request", "user", "Rewrite docs cleanly. Never drop benchmarks."),
+            SessionEvent("a1", 2, "assistant_update", "assistant", "Started auditing README."),
+        ],
+    )
+    save_checkpoint(repo, compile_handoff(early, repo_path=repo))
+
+    newer_live = SessionTranscript(
+        provider="antigravity",
+        session_id="sess-live-001",
+        cwd=str(repo),
+        updated_at="2027-01-02T12:05:00Z",
+        events=[
+            *early.events,
+            SessionEvent("u2", 3, "user_request", "user", "Push the finished docs."),
+            SessionEvent("a2", 4, "assistant_update", "assistant", "Pushed full docs suite to origin/main at 045f47b."),
+        ],
+    )
+    monkeypatch.setattr(hooks_mod, "discover_latest_session", lambda root: newer_live)
+
+    injected = run_hook("session-start", repo_path=str(repo), stdin_payload={"cwd": str(repo)}, output_format="plain")
+    assert "045f47b" in injected
+    assert "Never drop benchmarks." in injected
+
+
+def test_conversational_task_prompts_not_misclassified_as_standing_constraints():
+    task_only = (
+        "Now update the docs and README. It should be of top quality. "
+        "We need to understand the functionalities of our plugin here."
+    )
+    assert constraint_clauses(task_only) == []
+
+    real_rules = (
+        "Never delete frontend/. "
+        "It should not push to main. "
+        "Make sure all 60 tests pass."
+    )
+    clauses = constraint_clauses(real_rules)
+    assert len(clauses) == 3
+    assert any("Never delete frontend/" in c for c in clauses)
+    assert any("should not push to main" in c for c in clauses)
+    assert any("Make sure all 60 tests pass" in c for c in clauses)

@@ -34,7 +34,7 @@ _USER_QUERY_WRAPPER = re.compile(r"</?user_query>", re.I)
 _PRIVATE_USE_MARKER = re.compile(r"[\ue000-\uf8ff]")
 _CONSTRAINT = re.compile(
     r"\b(?:must|never|only|do not|don't|dont|without|avoid|cannot|can't|required|preserve|keep|"
-    r"should|need to|has to|no more than|at most|at least|unchanged|read.only|budget)\b",
+    r"should\s+not|shouldn't|has to|no more than|at most|at least|unchanged|read.only|budget|always|make sure)\b",
     re.I,
 )
 _FORBID = re.compile(r"\b(?:never|do not|don't|dont|avoid|without|cannot|can't|stop|no\s+\w+)\b", re.I)
