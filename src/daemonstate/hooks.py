@@ -297,6 +297,8 @@ def run_hook(
         return {"ok": True, "action": "checkpoint_saved", "ref": (saved or {}).get("ref"), "latency_ms": pack.latency_ms}
 
     if event_name == "session-start":
+        if is_paused(root):
+            return "" if output_format == "plain" else {}
         pack_dict: dict[str, Any] | None = None
         ckpt_ref: str | None = None
         try:

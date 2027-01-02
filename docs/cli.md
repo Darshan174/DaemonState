@@ -142,7 +142,7 @@ daemonstate resume [--repo PATH] [--json]
 ```
 
 - State is stored in `.git/daemonstate-paused` so `git status` stays completely clean.
-- When paused, `pre-compact`, `stop`, and `prompt-recall` hooks become clean no-ops without removing or editing your hook configuration.
+- When paused, **all** hooks (`pre-compact`, `stop`, `session-start`, `prompt-recall`) become clean no-ops and MCP tools return `paused` without serving prior context — nothing is deleted.
 - `daemonstate doctor` displays `Auto-capture: paused` while paused.
 
 ---

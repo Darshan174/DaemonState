@@ -223,7 +223,7 @@ def cmd_pause(args: argparse.Namespace, *, paused: bool) -> int:
         print(json.dumps(info, indent=2))
     else:
         word = "Paused" if paused else "Resumed"
-        print(f"{word} DaemonState auto-checkpointing for {info['repo_root']}.")
+        print(f"{word} DaemonState (hooks + MCP) for {info['repo_root']}.")
     return 0
 
 

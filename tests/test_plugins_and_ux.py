@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
 
-from daemonstate import cli
+from daemonstate import cli, mcp_server
 from daemonstate.doctor import is_paused, register_mcp_configs, run_doctor, set_paused
 from daemonstate.git_store import list_checkpoints, prune_checkpoints, save_checkpoint
 from daemonstate.hooks import run_hook
@@ -106,18 +107,24 @@ def test_pause_resume_prune_universal_mcp_and_ui_rendering(tmp_path: Path, monke
     monkeypatch.setenv("CURSOR_HOME", str(tmp_path / ".e4"))
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path / ".e5"))
 
-    # Pause blocks auto-checkpoint hooks cleanly without dirtying git status
+    # Pause blocks ALL hooks (stop, session-start, prompt-recall) AND MCP cleanly without deleting data
+    save_checkpoint(repo, _dummy_pack("pre-pause-1", 1))
     assert is_paused(repo) is False
     assert cli.main(["pause", "--repo", str(repo)]) == 0
     assert "Paused" in capsys.readouterr().out
     assert is_paused(repo) is True
     assert run_hook("stop", repo_path=str(repo), stdin_payload={}, output_format="claude")["action"] == "paused"
     assert run_hook("stop", repo_path=str(repo), stdin_payload={}, output_format="antigravity") == {}
+    assert run_hook("session-start", repo_path=str(repo), stdin_payload={"cwd": str(repo)}, output_format="antigravity") == {}
+    assert run_hook("session-start", repo_path=str(repo), stdin_payload={"cwd": str(repo)}, output_format="plain") == ""
+    mcp_paused = json.loads(asyncio.run(mcp_server.call_tool("get_session_context", {"repo_path": str(repo)}))[0].text)
+    assert mcp_paused["ok"] is False and mcp_paused["paused"] is True
     assert subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout == ""
     assert cli.main(["resume", "--repo", str(repo)]) == 0
     assert "Resumed" in capsys.readouterr().out
     assert is_paused(repo) is False
     set_paused(repo, False)
+    prune_checkpoints(repo, session_id="pre-pause-1")
 
     # Universal MCP registration wires .mcp.json, .cursor/mcp.json, and Antigravity mcp_config.json
     mcp_res = register_mcp_configs(repo)

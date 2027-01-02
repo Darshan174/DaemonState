@@ -12,6 +12,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from daemonstate.compiler import DEFAULT_TOKEN_BUDGET, compile_handoff
+from daemonstate.doctor import is_paused
 from daemonstate.git_store import (
     GitStoreError,
     list_checkpoints,
@@ -246,6 +247,15 @@ def _compile_or_load(
 async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
     args = arguments or {}
     try:
+        if is_paused(_resolve_repo_root(args.get("repo_path"))):
+            return _json_reply({
+                "ok": False,
+                "paused": True,
+                "error": {
+                    "code": "paused",
+                    "message": "DaemonState is paused for this repository. Run `daemonstate resume` to re-enable continuity.",
+                },
+            })
         if name == "get_session_context":
             budget = int(args.get("token_budget") or DEFAULT_TOKEN_BUDGET)
             if budget <= 0:
