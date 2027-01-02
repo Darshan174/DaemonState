@@ -114,6 +114,10 @@ output/
 # Operational artifacts
 # ===========================
 benchmark_report.html
+.mcp.json
+.agents/hooks.json
+.claude/settings.json
+.cursor/hooks.json
 # scripts/backup.sh default output directory
 backups/
 *.dump
