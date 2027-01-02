@@ -17,7 +17,7 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Lint
         run: ruff check src tests scripts
-      - name: Enforce 400-line file & 5,000-LOC budget ratchet
+      - name: Enforce 400-line file & 6,000-LOC budget ratchet
         run: python scripts/check_max_lines.py
       - name: Run unit & integration tests
         run: pytest -q

@@ -157,3 +157,32 @@ def list_checkpoints(
         })
     entries.sort(key=lambda item: str(item.get("saved_at_utc") or ""), reverse=True)
     return entries[:limit]
+
+
+def load_recent_checkpoints(
+    repo_path: str | Path,
+    *,
+    branch: str | None = None,
+    limit: int = 5,
+    exclude_session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load the newest distinct-session checkpoints on a branch for cross-day memory rollup."""
+    root = resolve_git_root(repo_path)
+    target_branch = branch or current_branch(root)
+    refs = list_checkpoints(root, branch=target_branch, limit=limit * 4)
+    seen_sessions: set[str] = set()
+    if exclude_session_id:
+        seen_sessions.add(exclude_session_id)
+    loaded: list[dict[str, Any]] = []
+    for item in refs:
+        sid = str(item.get("session_id") or "")
+        if sid and sid in seen_sessions:
+            continue
+        payload = load_checkpoint(root, ref=item["ref"])
+        if payload:
+            if sid:
+                seen_sessions.add(sid)
+            loaded.append(payload)
+            if len(loaded) >= limit:
+                break
+    return loaded

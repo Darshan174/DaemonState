@@ -1,4 +1,4 @@
-"""Repo- and worktree-scoped local session discovery across Claude Code, Codex, OpenCode, and Cursor."""
+"""Repo- and worktree-scoped local session discovery across Claude Code, Codex, OpenCode, Cursor, and Antigravity."""
 
 from __future__ import annotations
 
@@ -8,6 +8,11 @@ from datetime import datetime
 from pathlib import Path
 
 from daemonstate.models import SessionTranscript
+from daemonstate.parsers.antigravity import (
+    discover_antigravity_files,
+    parse_antigravity_file,
+    peek_antigravity_matches,
+)
 from daemonstate.parsers.claude import discover_claude_files, parse_claude_file, peek_claude_cwd
 from daemonstate.parsers.codex import discover_codex_files, parse_codex_file, peek_codex_cwd
 from daemonstate.parsers.cursor import (
@@ -18,7 +23,7 @@ from daemonstate.parsers.cursor import (
 )
 from daemonstate.parsers.opencode import discover_opencode_sessions
 
-ALL_PROVIDERS = ("claude", "codex", "opencode", "cursor")
+ALL_PROVIDERS = ("claude", "codex", "opencode", "cursor", "antigravity")
 
 
 def _norm_path(raw: str | Path) -> Path | None:
@@ -83,8 +88,6 @@ def _matches_repo(
         if cwd_path == root or root in cwd_path.parents:
             return True
 
-    # Fallback for pruned/archived Paradev, Superset, Orca, or Codex worktrees:
-    # e.g. ~/.paradev/worktrees/<repo_name>/<slug>
     if repo_name:
         target = repo_name.lower()
         parts = [part.lower() for part in cwd_path.parts]
@@ -95,9 +98,7 @@ def _matches_repo(
 
 
 def _match_cursor_slug(slug: str | None, repo_roots: list[Path]) -> Path | None:
-    if not repo_roots:
-        return None
-    if not slug:
+    if not repo_roots or not slug:
         return None
     slug_low = slug.lower()
     for root in repo_roots:
@@ -117,6 +118,7 @@ def discover_sessions(
     codex_home: str | Path | None = None,
     opencode_home: str | Path | None = None,
     cursor_home: str | Path | None = None,
+    antigravity_home: str | Path | None = None,
 ) -> list[SessionTranscript]:
     """Discover newest local coding-agent sessions for a repo (including all Git worktrees)."""
     requested = tuple(dict.fromkeys(p.strip().lower() for p in (providers or ALL_PROVIDERS)))
@@ -192,6 +194,19 @@ def discover_sessions(
                     if matched >= limit:
                         break
 
+    if "antigravity" in requested:
+        matched = 0
+        for path in discover_antigravity_files(antigravity_home, limit=min(scan_limit, 80)):
+            cwd_hint = peek_antigravity_matches(path, repo_roots) if repo_roots else None
+            if repo_roots and cwd_hint is None:
+                continue
+            transcript = parse_antigravity_file(path, repo_roots=repo_roots, cwd_hint=cwd_hint)
+            if transcript and (not repo_roots or _matches_repo(transcript.cwd, repo_roots, repo_name)):
+                if _add(transcript):
+                    matched += 1
+                    if matched >= limit:
+                        break
+
     found.sort(key=lambda s: (_ts_epoch(s.updated_at), s.session_id), reverse=True)
     return found[:limit]
 
@@ -205,6 +220,7 @@ def discover_latest_session(
     codex_home: str | Path | None = None,
     opencode_home: str | Path | None = None,
     cursor_home: str | Path | None = None,
+    antigravity_home: str | Path | None = None,
 ) -> SessionTranscript | None:
     sessions = discover_sessions(
         repo_path,
@@ -215,5 +231,6 @@ def discover_latest_session(
         codex_home=codex_home,
         opencode_home=opencode_home,
         cursor_home=cursor_home,
+        antigravity_home=antigravity_home,
     )
     return sessions[0] if sessions else None

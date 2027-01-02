@@ -1,4 +1,4 @@
-"""Full-capture request & constraint timeline; compresses entries, never drops requests."""
+"""Full-capture request & constraint timeline with deterministic pivot & override resolution."""
 
 from __future__ import annotations
 
@@ -11,19 +11,42 @@ from daemonstate.safety import redact_text
 
 _COMPACTION = "This session is being continued from a previous conversation that ran out of context."
 _INTERRUPTION = re.compile(r"^\s*\[Request interrupted by user(?:[^\]]*)\]\s*$", re.I)
+_HARNESS_NOISE = re.compile(
+    r"^\s*(?:Tool loaded\.?|/(?:effort|compact|clear|help|status|model)\b.*)$",
+    re.I,
+)
 _NOISE_PREFIX = re.compile(
     r"^\s*(?:<(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|recommended_plugins)\b|# AGENTS\.md\b)",
     re.I,
 )
 _CODEX_REQUEST_MARKER = re.compile(r"(?m)^##\s+My request for Codex:\s*$")
 _CONTROL_BLOCK = re.compile(
-    r"<(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|recommended_plugins)\b[^>]*>[\s\S]*?</(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|recommended_plugins)>",
+    r"<(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|recommended_plugins|"
+    r"local-command-caveat|local-command-stdout|command-name|command-message|command-args|timestamp)"
+    r"\b[^>]*>[\s\S]*?</(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|"
+    r"recommended_plugins|local-command-caveat|local-command-stdout|command-name|command-message|command-args|timestamp)>",
     re.I,
 )
+_USER_QUERY_WRAPPER = re.compile(r"</?user_query>", re.I)
 _PRIVATE_USE_MARKER = re.compile(r"[\ue000-\uf8ff]")
 _CONSTRAINT = re.compile(
     r"\b(?:must|never|only|do not|don't|dont|without|avoid|cannot|can't|required|preserve|keep|"
-    r"should|need to|has to|no more than|at most|at least|unchanged|read.only|free|budget|no\s+\w+)\b",
+    r"should|need to|has to|no more than|at most|at least|unchanged|read.only|budget)\b",
+    re.I,
+)
+_FORBID = re.compile(r"\b(?:never|do not|don't|dont|avoid|without|cannot|can't|stop|no\s+\w+)\b", re.I)
+_PIVOT = re.compile(
+    r"\b(?:actually|forget|never\s*mind|scratch that|change of plan|instead of|ignore (?:earlier|previous|what i said)|"
+    r"don't bother|drop the|remove the|delete the|switch to|new task|now let's|now we need)\b",
+    re.I,
+)
+_APPROVAL = re.compile(
+    r"\b(?:go ahead|proceed|do it|approved|yes[,.]?\s+(?:do|go|push|run|build|implement)|start (?:building|implementing)|execute)\b",
+    re.I,
+)
+_PLAN_GATE = re.compile(
+    r"\b(?:plan first|give me (?:the )?plan|gimme (?:the )?plan|wait for (?:my )?(?:approval|go ahead)|"
+    r"only when i say go ahead|don't edit yet|discussion only|\[discussion only\])\b",
     re.I,
 )
 _FUTURE = re.compile(
@@ -37,12 +60,26 @@ _OUTCOME = re.compile(
     re.I,
 )
 _PROTECTED_TOKEN = re.compile(r"""`[^`]+`|["'][^"'\n]+["']|(?:[\w.-]+/)+[\w.-]+|\b\d+\b|[<>=!]+""")
+_TARGET_WORD = re.compile(r"[a-z0-9][a-z0-9_./-]{2,}", re.I)
+_STOP = frozenset(
+    "the and for with that this from into your our are was were have has had not but can will "
+    "must never only dont avoid without keep preserve should need more than least make sure "
+    "actually forget instead switch delete remove drop push please could would just also then "
+    "now let work when say ahead first plan only".split()
+)
+_PASSIVE_DOC = re.compile(
+    r"^(?:[-*#>|]|unknown:|coverage\b|assessment axes:|linked tests|surface evidence:|"
+    r"internal-chain|dependency meaning:|intended behavior:|completion status:|semantic delta|"
+    r"no exact|no repository|git status and syntax|they provide context|documented flows)",
+    re.I,
+)
 
 
 def authored_request(event: SessionEvent) -> str | None:
     if event.role != "user" or event.event_type not in {"user_request", "runtime_instruction"}:
         return None
-    text = _CONTROL_BLOCK.sub("", event.content or "").strip()
+    text = _CONTROL_BLOCK.sub("", event.content or "")
+    text = _USER_QUERY_WRAPPER.sub("", text).strip()
     marker = _CODEX_REQUEST_MARKER.search(text)
     if marker:
         text = text[marker.end() :].strip()
@@ -51,20 +88,40 @@ def authored_request(event: SessionEvent) -> str | None:
         or text.startswith(_COMPACTION)
         or _NOISE_PREFIX.match(text)
         or _INTERRUPTION.fullmatch(text)
+        or _HARNESS_NOISE.fullmatch(text)
     ):
         return None
     return text
 
 
+def _target_nouns(text: str) -> set[str]:
+    return {
+        m.group(0).casefold().strip("./")
+        for m in _TARGET_WORD.finditer(text)
+        if m.group(0).casefold() not in _STOP and len(m.group(0)) >= 4
+    }
+
+
+def _polarity(text: str) -> str:
+    return "forbid" if _FORBID.search(text) else "require"
+
+
 def constraint_clauses(text: str) -> list[str]:
-    """Extract explicit user-authored constraints, ignoring code fences and quotes."""
+    """Extract actionable user-authored constraints; skip questions, code fences, and pasted docs."""
     stripped = re.sub(r"(?ms)^\s*(```+|~~~+).*?^\s*\1\s*$", "", text)
+    # Truncate before large pasted markdown documents (e.g. '# Workspace Context\n...')
+    doc_heading = re.search(r"(?m)^#{1,3}\s+\S+", stripped)
+    if doc_heading and len(stripped) - doc_heading.start() > 400:
+        stripped = stripped[: doc_heading.start()]
     clauses: list[str] = []
-    for raw in re.split(r"(?<=[.!?])\s+|\n+", stripped):
-        if raw.lstrip().startswith(">"):
+    for raw in re.split(r"(?<=[.!?])\s+|\n+|(?:\s+and\s+|\s*,\s*but\s+|\s+but\s+)(?=(?:never|don't|do not|avoid|without|always|must|keep|preserve)\b)", stripped, flags=re.I):
+        line = raw.strip()
+        if not line or _PASSIVE_DOC.match(line):
             continue
-        clause = " ".join(raw.split()).strip()
-        if clause and _CONSTRAINT.search(clause):
+        clause = " ".join(line.split()).strip()
+        if not clause or clause.endswith("?") or len(clause) > 220 or len(clause.split()) < 3:
+            continue
+        if _CONSTRAINT.search(clause) or _PLAN_GATE.search(clause):
             clauses.append(clause)
     return list(dict.fromkeys(clauses))
 
@@ -84,7 +141,7 @@ def _ref(event: SessionEvent) -> dict[str, Any]:
 
 
 class SessionTimeline:
-    """Scans 100% of a capture so Event #1 requests and constraints never vanish."""
+    """Scans 100% of a capture with deterministic pivot & constraint-override resolution."""
 
     def __init__(self) -> None:
         self.entries: list[dict[str, Any]] = []
@@ -92,15 +149,50 @@ class SessionTimeline:
         self._constraint_keys: dict[str, int] = {}
         self.request_count = 0
 
+    def _resolve_overrides(self, text: str, seq: int) -> None:
+        """Mark earlier plan-gates resolved or earlier conflicting constraints overridden."""
+        is_approval = bool(_APPROVAL.search(text))
+        is_pivot = bool(_PIVOT.search(text))
+        new_pol = _polarity(text)
+        new_nouns = _target_nouns(text)
+
+        for item in self.constraints:
+            if item.get("status") != "active":
+                continue
+            if is_approval and item.get("is_plan_gate"):
+                item["status"] = "resolved"
+                item["overridden_by"] = seq
+                continue
+            old_nouns = _target_nouns(item["text"])
+            overlap = new_nouns & old_nouns
+            if not overlap:
+                continue
+            # Explicit pivot/reversal mentioning the same target OR opposite polarity on same target
+            if is_pivot or (new_pol != item.get("polarity") and (is_approval or len(overlap) >= 2 or "push" in text.lower() and "push" in item["text"].lower())):
+                item["status"] = "overridden"
+                item["overridden_by"] = seq
+
     def request(self, event: SessionEvent, text: str) -> None:
         self.request_count += 1
         ref = _ref(event)
         safe = redact_text(text)
+        self._resolve_overrides(safe, event.sequence_number)
+
         cids: list[int] = []
         for clause in constraint_clauses(safe):
             if clause not in self._constraint_keys:
                 self._constraint_keys[clause] = len(self.constraints)
-                self.constraints.append({"text": clause, **ref})
+                self.constraints.append({
+                    "text": clause,
+                    "status": "active",
+                    "polarity": _polarity(clause),
+                    "is_plan_gate": bool(_PLAN_GATE.search(clause)),
+                    **ref,
+                })
+            else:
+                existing = self.constraints[self._constraint_keys[clause]]
+                existing["status"] = "active"
+                existing.pop("overridden_by", None)
             cids.append(self._constraint_keys[clause])
 
         if (
@@ -114,8 +206,10 @@ class SessionTimeline:
             prev["outcome"] = None
             return
 
+        role_kind = "opening" if not self.entries else ("pivot" if _PIVOT.search(safe) else "follow_up")
         self.entries.append({
             "text": safe,
+            "role_kind": role_kind,
             "requests": [ref],
             "constraint_ids": cids,
             "redacted": safe != text,
@@ -133,7 +227,7 @@ class SessionTimeline:
             if not ln.endswith("?")
             and not _PRIVATE_USE_MARKER.search(ln)
             and not _FUTURE.match(ln.replace("’", "'"))
-            and not re.match(r"^(?:#|\d+[:\t]|[+@{}]|def |class |import |from |const |let |return )", ln)
+            and not re.match(r"^(?:#|\d+[:\t]|[+@{}|]|def |class |import |from |const |let |return )", ln)
         ]
         candidates = [ln for ln in prose if _OUTCOME.search(ln)]
         if not candidates and not prose:
@@ -153,11 +247,32 @@ class SessionTimeline:
             **_ref(event),
         }
 
+    def active_goal(self) -> dict[str, Any] | None:
+        """Return the latest substantive or pivoted user request."""
+        if not self.entries:
+            return None
+        for entry in reversed(self.entries):
+            if entry.get("role_kind") == "pivot" and len(entry["text"].split()) >= 4:
+                return entry
+        for entry in reversed(self.entries):
+            if len(entry["text"].split()) >= 5 and not _APPROVAL.fullmatch(entry["text"].strip(" .!")):
+                return entry
+        return self.entries[-1]
+
     def to_dict(self) -> dict[str, Any]:
+        active = [c for c in self.constraints if c.get("status") == "active"]
+        overridden = [c for c in self.constraints if c.get("status") != "active"]
+        goal = self.active_goal()
         return {
-            "schema_version": "session_timeline.v1",
+            "schema_version": "session_timeline.v2",
             "entries": self.entries,
-            "constraints": self.constraints,
+            "constraints": active,
+            "overridden_constraints": overridden,
+            "active_goal": {
+                "text": goal["text"],
+                "role_kind": goal.get("role_kind"),
+                "sequence_number": goal["requests"][-1]["sequence_number"],
+            } if goal else None,
             "source_request_count": self.request_count,
             "entry_count": len(self.entries),
             "merged_request_count": self.request_count - len(self.entries),
@@ -185,8 +300,9 @@ def render_timeline(timeline: Mapping[str, Any], *, max_chars: int = 3_200) -> s
             seq = str(refs[0]["sequence_number"])
             if len(refs) > 1:
                 seq += f" (+{len(refs) - 1} repeats)"
-            preview = _words(entry["text"], max(8, req_words) if idx == 0 else req_words)
-            lines.append(f"- #{seq}: {preview}")
+            tag = " [pivot]" if entry.get("role_kind") == "pivot" else ""
+            preview = _words(entry["text"], max(8, req_words) if idx in {0, len(entries) - 1} else req_words)
+            lines.append(f"- #{seq}{tag}: {preview}")
             outcome = entry.get("outcome")
             if outcome and out_words:
                 ref = f"#{outcome['sequence_number']}"
@@ -217,13 +333,24 @@ def render_timeline(timeline: Mapping[str, Any], *, max_chars: int = 3_200) -> s
     return rendered
 
 
-def render_pinned_constraints(timeline: Mapping[str, Any], *, visible_text: str) -> str:
+def render_pinned_constraints(
+    timeline: Mapping[str, Any],
+    *,
+    visible_text: str,
+    max_items: int = 10,
+) -> str:
     visible = " ".join(visible_text.split())
-    missing = [
-        item for item in (timeline.get("constraints") or []) if item["text"] not in visible
-    ]
+    active = list(reversed(timeline.get("constraints") or []))
+    missing = [item for item in active if item["text"] not in visible][:max_items]
+    overridden = timeline.get("overridden_constraints") or []
     if not missing:
         return ""
-    lines = ["## Pinned user constraints", "", "Explicit prior constraints (historical, not permission to act):"]
+    lines = [
+        "## Active user constraints (newest-first)",
+        "",
+        "If two user rules conflict, the higher event number ALWAYS wins:",
+    ]
     lines.extend(f"- #{item['sequence_number']}: {item['text']}" for item in missing)
+    if overridden:
+        lines.append(f"_{len(overridden)} earlier overridden/resolved gate(s) excluded._")
     return "\n".join(lines) + "\n"

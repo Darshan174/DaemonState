@@ -5,7 +5,7 @@
 <h1 align="center">DaemonState v2</h1>
 
 <p align="center">
-  Zero-LLM deterministic session state compiler, lifecycle hooks &amp; read-only MCP server for Claude Code, Codex, OpenCode, and Cursor — in <code>&lt;4,900</code> lines of Python, <code>&lt;20 ms</code> per handoff, and hidden Git refs.
+  Zero-LLM deterministic session state compiler, universal lifecycle hooks &amp; read-only MCP server for Antigravity, Claude Code, Codex, OpenCode, and Cursor — in <code>&lt;5,500</code> lines of Python, <code>&lt;20 ms</code> per handoff, and hidden Git refs.
 </p>
 
 <p align="center">
@@ -42,9 +42,9 @@ flowchart LR
         R3 --> R4["Fresh Agent:<br/>sees stale 'running', trusts piped exit=0,<br/>drops Event #1 constraints"]
     end
 
-    subgraph DS["DaemonState v2 (0 LLM calls, ~15 ms, <4,900 LOC)"]
+    subgraph DS["DaemonState v2 (0 LLM calls, ~15 ms, <5,500 LOC)"]
         direction LR
-        P["Local Log Parsers<br/>Claude · Codex · OpenCode · Cursor"] --> AL["AsyncResultLinker<br/>(cell_id / session_id / bash_id / task_id<br/>+ cell->PTY handoff)"]
+        P["Local Log Parsers<br/>Antigravity · Claude · Codex · OpenCode · Cursor"] --> AL["AsyncResultLinker<br/>(cell_id / session_id / bash_id / task_id<br/>+ cell->PTY handoff)"]
         AL --> CO["CheckIdentity + CheckOutcomes<br/>(strips tail/tee, rejects piped exit=0,<br/>6-runner supersession + stale-after-edit)"]
         AL --> TL["SessionTimeline<br/>(scans 100% of capture;<br/>pins Event #1 + mid-session rules)"]
         CO --> RRF["4-Way RRF + Safety Gate<br/>(pins first/last turns + constraints<br/>+ SHA-256 locators + omitted-event index)"]
@@ -71,8 +71,8 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 Run `daemonstate init --write-mcp --install-hooks` inside your repo (or wire directly):
 
 ```bash
-# Automatic PreCompact checkpoint + SessionStart verified injection (Claude Code)
-.venv/bin/daemonstate install-hooks
+# Universal zero-touch continuity hooks & affirmation rules across Claude Code, Antigravity, Cursor, Codex/OpenCode
+.venv/bin/daemonstate install-hooks --target all
 
 # Diagnose harnesses, hooks, MCP config, and live compile speed
 .venv/bin/daemonstate doctor
@@ -120,7 +120,7 @@ Full reports and methodology live in [`docs/benchmarks/`](docs/benchmarks/README
 
 ---
 
-## Codebase Map (Enforced 400-Line File & 5,000-LOC Ratchet)
+## Codebase Map (Enforced 400-Line File & 6,000-LOC Ratchet)
 
 Every source module is strictly `<= 400` lines (`python scripts/check_max_lines.py` runs in CI):
 

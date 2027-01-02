@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Source-budget ratchet: fail CI if any core file exceeds 400 lines or total > 5,000."""
+"""Source-budget ratchet: fail CI if any core file exceeds 400 lines or total > 6,000."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 MAX_FILE_LINES = 400
-MAX_TOTAL_LINES = 5_000
+MAX_TOTAL_LINES = 6_000
 
 
 def main() -> int:

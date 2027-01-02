@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +24,62 @@ def markdown_fence_for(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
+def _compact_preview(text: str, max_chars: int = 240) -> str:
+    plain = re.sub(r"(?ms)^\s*(```+|~~~+).*?^\s*\1\s*$", " [code] ", text)
+    one = " ".join(plain.split())
+    return one if len(one) <= max_chars else one[: max_chars - 1].rstrip() + "…"
+
+
+def render_current_state(
+    transcript: SessionTranscript,
+    analysis: Mapping[str, Any],
+    repo_map: Mapping[str, Any] | None,
+) -> str:
+    """Render a compact, top-of-brief 'Current state (start here)' summary."""
+    lines = ["## Current state (start here)", ""]
+    timeline = analysis.get("timeline") or {}
+    goal = timeline.get("active_goal")
+    if goal and goal.get("text"):
+        tag = " (latest pivot)" if goal.get("role_kind") == "pivot" else ""
+        lines.append(f"- **Active goal{tag} (#{goal['sequence_number']}):** {_compact_preview(goal['text'], 220)}")
+    final_asst = analysis.get("final_assistant")
+    if final_asst and final_asst.get("text"):
+        lines.append(f"- **Where last session stopped (#{final_asst['sequence_number']}):** {_compact_preview(final_asst['text'], 260)}")
+
+    active_checks = [
+        c for c in (analysis.get("latest_checks") or [])
+        if c.get("pinned") and c.get("capture_state") != "superseded"
+    ]
+    if active_checks:
+        failed = [c for c in active_checks if c["status"] == "failed"]
+        stale = [c for c in active_checks if c.get("stale_after_edit") and c["status"] == "passed"]
+        unknown = [c for c in active_checks if c["status"] in {"running", "unknown"}]
+        passed = [c for c in active_checks if c["status"] == "passed" and not c.get("stale_after_edit")]
+        parts = [
+            *([] if not failed else [f"{len(failed)} failed (`{failed[0]['display_command']}`)"]),
+            *([] if not stale else [f"{len(stale)} stale after edits (`{stale[0]['display_command']}`)"]),
+            *([] if not unknown else [f"{len(unknown)} unconfirmed"]),
+            *([] if not passed else [f"{len(passed)} passed"]),
+        ]
+        lines.append(f"- **Verification:** {', '.join(parts)}")
+
+    sgit = analysis.get("session_git") or {}
+    git_bits = [
+        *([] if not sgit.get("branches") else [f"session touched branch `{sgit['branches'][-1]}`"]),
+        *([] if not sgit.get("commits") else [f"latest commit `{sgit['commits'][-1]}`"]),
+        *([] if not sgit.get("prs") else ["PR " + ", ".join(sgit["prs"][-3:])]),
+        *([] if not (repo_map and repo_map.get("branch")) else [f"live repo now on `{repo_map['branch']}` @ `{repo_map.get('head') or 'unknown'}`"]),
+    ]
+    if git_bits:
+        lines.append("- **Git & PR truth:** " + " · ".join(git_bits))
+    lines.append(
+        "- **Continuity check:** Start your first reply with a 2-line **Resumed** confirmation naming this session/branch, active checks & constraints, and your immediate next step."
+    )
+    return "\n".join(lines) + "\n"
+
+
 def render_latest_checks(latest_checks: list[dict[str, Any]], *, max_chars: int) -> str:
-    """Render up to 8 active verification checks, prioritizing failures/unknowns."""
+    """Render up to 8 active verification checks, prioritizing failures/stale/unknowns."""
     records = sorted(
         (
             item
@@ -73,43 +127,52 @@ def render_latest_checks(latest_checks: list[dict[str, Any]], *, max_chars: int)
 
 
 def render_prior_branch_context(
-    prior_checkpoint: Mapping[str, Any] | None,
+    prior_checkpoints: Sequence[Mapping[str, Any]],
     *,
     current_session_id: str,
     current_checks: list[dict[str, Any]],
     visible_text: str,
-    max_chars: int = 800,
+    max_chars: int = 900,
 ) -> str:
-    """Carry forward unresolved failures & unrepeated constraints from an earlier branch session."""
-    if not prior_checkpoint or prior_checkpoint.get("session_id") == current_session_id:
+    """Roll up unresolved failures & constraints across the last N branch sessions."""
+    priors = [cp for cp in prior_checkpoints if cp and cp.get("session_id") != current_session_id]
+    if not priors:
         return ""
     current_keys = {c.get("command_key") for c in current_checks}
-    prior_failed = [
-        c
-        for c in (prior_checkpoint.get("latest_checks") or [])
-        if c.get("pinned")
-        and c.get("capture_state") != "superseded"
-        and c.get("status") == "failed"
-        and c.get("command_key") not in current_keys
-    ]
+    seen_fail_keys: set[str] = set()
+    prior_failed: list[tuple[str, dict[str, Any]]] = []
     visible = " ".join(visible_text.split())
-    prior_constraints = [
-        c
-        for c in ((prior_checkpoint.get("timeline") or {}).get("constraints") or [])
-        if c.get("text") and c["text"] not in visible
-    ]
+    seen_constraints: set[str] = set()
+    prior_constraints: list[tuple[str, dict[str, Any]]] = []
+    trail: list[str] = []
+
+    for cp in priors[:5]:
+        tag = f"{cp.get('provider')}:{cp.get('session_id')}"
+        trail.append(tag)
+        for c in cp.get("latest_checks") or []:
+            ck = str(c.get("command_key") or "")
+            if c.get("pinned") and c.get("capture_state") != "superseded" and c.get("status") == "failed" and ck not in current_keys and ck not in seen_fail_keys:
+                seen_fail_keys.add(ck)
+                prior_failed.append((tag, c))
+        for item in (cp.get("timeline") or {}).get("constraints") or []:
+            txt = str(item.get("text") or "")
+            if txt and txt not in visible and txt not in seen_constraints:
+                seen_constraints.add(txt)
+                prior_constraints.append((tag, item))
+
     if not prior_failed and not prior_constraints:
         return ""
-    lines = [
-        f"## Prior branch session (`{prior_checkpoint.get('provider')}:{prior_checkpoint.get('session_id')}`)",
-        "",
-        "Unresolved items carried forward from the previous checkpoint on this branch:",
-    ]
-    for c in prior_failed[:4]:
+    header = (
+        f"## Prior branch session (`{trail[0]}`)"
+        if len(trail) == 1
+        else f"## Cross-session branch memory ({len(trail)} prior sessions: {', '.join(f'`{t}`' for t in reversed(trail))})"
+    )
+    lines = [header, "", "Unresolved items carried forward from earlier checkpoints on this branch:"]
+    for tag, c in prior_failed[:4]:
         cmd = str(c.get("display_command") or c.get("normalized_command") or "").replace("`", "'")
-        lines.append(f"- Unresolved prior failure: `{cmd}` (event #{c.get('source_sequence_number')})")
-    for item in prior_constraints[:4]:
-        lines.append(f"- Prior constraint (#{item.get('sequence_number')}): {item['text']}")
+        lines.append(f"- Unresolved prior failure: `{cmd}` (event #{c.get('source_sequence_number')} in `{tag}`)")
+    for tag, item in prior_constraints[:5]:
+        lines.append(f"- Prior constraint (#{item.get('sequence_number')} in `{tag}`): {item['text']}")
     text = "\n".join(lines) + "\n"
     return text[:max_chars] if len(text) > max_chars else text
 
@@ -177,6 +240,7 @@ def compile_handoff(
     boundary_sequence: int | None = None,
     include_repo_map: bool = True,
     prior_checkpoint: Mapping[str, Any] | None = None,
+    prior_checkpoints: Sequence[Mapping[str, Any]] | None = None,
 ) -> HandoffPack:
     """Deterministically compile a token-budgeted HandoffPack in milliseconds."""
     started = time.perf_counter()
@@ -186,6 +250,18 @@ def compile_handoff(
         boundary_sequence if boundary_sequence is not None else transcript.boundary_sequence
     )
     analysis = analyze_events(transcript.events, boundary_sequence=effective_boundary)
+
+    repo_map_data: dict[str, Any] | None = None
+    if include_repo_map and repo_path is not None:
+        referenced = list(dict.fromkeys([*(analysis.get("edited_files") or []), *_referenced_paths(analysis["spans"])]))
+        observed_branch = (analysis.get("session_git") or {}).get("branches")
+        effective_session_branch = transcript.branch or (observed_branch[-1] if observed_branch else None)
+        repo_map_data = build_repo_map(
+            Path(repo_path),
+            referenced_paths=referenced,
+            session_cwd=transcript.cwd,
+            session_branch=effective_session_branch,
+        )
 
     header_lines = [
         f"# Session Handoff — {transcript.provider} `{transcript.session_id}`",
@@ -202,14 +278,11 @@ def compile_handoff(
         header_lines.append(f"- **Source transcript (read-only):** `{transcript.source_path}`")
 
     sections: list[str] = ["\n".join(header_lines)]
+    sections.append(render_current_state(transcript, analysis, repo_map_data).rstrip())
 
     checks_md = render_latest_checks(analysis["latest_checks"], max_chars=max(400, max_chars // 5))
     if checks_md:
         sections.append(checks_md.rstrip())
-
-    timeline_md = render_timeline(analysis["timeline"], max_chars=max(600, max_chars // 4))
-    if timeline_md:
-        sections.append(timeline_md.rstrip())
 
     constraints_md = render_pinned_constraints(
         analysis["timeline"], visible_text="\n\n".join(sections)
@@ -217,28 +290,27 @@ def compile_handoff(
     if constraints_md:
         sections.append(constraints_md.rstrip())
 
+    priors = list(prior_checkpoints or [])
+    if prior_checkpoint is not None:
+        priors.insert(0, prior_checkpoint)
     prior_md = render_prior_branch_context(
-        prior_checkpoint,
+        priors,
         current_session_id=transcript.session_id,
         current_checks=analysis["latest_checks"],
         visible_text="\n\n".join(sections),
-        max_chars=max(300, max_chars // 8),
+        max_chars=max(320, max_chars // 8),
     )
     if prior_md:
         sections.append(prior_md.rstrip())
 
-    repo_map_data: dict[str, Any] | None = None
-    if include_repo_map and repo_path is not None:
-        referenced = list(dict.fromkeys([*(analysis.get("edited_files") or []), *_referenced_paths(analysis["spans"])]))
-        repo_map_data = build_repo_map(
-            Path(repo_path),
-            referenced_paths=referenced,
-            session_cwd=transcript.cwd,
-            session_branch=transcript.branch,
-        )
+    if repo_map_data is not None:
         repo_md = render_repo_map(repo_map_data, max_chars=max(450, max_chars // 5))
         if repo_md:
             sections.append(repo_md.rstrip())
+
+    timeline_md = render_timeline(analysis["timeline"], max_chars=max(500, max_chars // 5))
+    if timeline_md:
+        sections.append(timeline_md.rstrip())
 
     baseline = "\n\n".join(sections)
     evidence_header = (
@@ -279,10 +351,7 @@ def compile_handoff(
     if len(markdown) > max_chars:
         markdown = _assemble(selected, include_omitted=False)
 
-    omitted_event_ids = sorted(
-        {sp["source_event_id"] for sp in analysis["spans"]}
-        - {sp["source_event_id"] for sp in selected}
-    )
+    omitted_count = len({sp["source_event_id"] for sp in analysis["spans"]} - {sp["source_event_id"] for sp in selected})
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
     return HandoffPack(
         schema_version=SCHEMA_VERSION,
@@ -302,7 +371,7 @@ def compile_handoff(
             "scanned_events": analysis["scanned_events"],
             "reviewed_events": analysis["reviewed_events"],
             "selected_spans": len(selected),
-            "omitted_events": len(omitted_event_ids),
+            "omitted_events": omitted_count,
             "async_linked": analysis["async_linked"],
             "async_unlinked": analysis["async_unlinked"],
             "async_ambiguous": analysis["async_ambiguous"],
@@ -311,6 +380,7 @@ def compile_handoff(
             "injections_blocked": analysis["injections_blocked"],
             "stale_checks": sum(1 for c in analysis["latest_checks"] if c.get("stale_after_edit")),
             "drift_warnings": len((repo_map_data or {}).get("drift_warnings") or []),
+            "prior_sessions_chained": len([cp for cp in priors if cp and cp.get("session_id") != transcript.session_id]),
             "model_calls": 0,
         },
         limitations=analysis["limitations"],

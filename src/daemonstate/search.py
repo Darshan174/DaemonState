@@ -49,19 +49,26 @@ def search_transcript(
     docs: list[tuple[Any, str, Counter[str], int]] = []
     df: Counter[str] = Counter()
     for ev in transcript.events:
-        if ev.role in {"system", "developer"} or not ev.content:
+        if ev.role in {"system", "developer"}:
             continue
         is_tool = ev.event_type in {"tool_result", "command_result"}
-        safe, blocked = _safe_event_text(ev.content, is_tool=is_tool)
-        if blocked or not safe:
+        cmd = redact_text(ev.payload.get("command"))
+        edited = " ".join(str(p) for p in (ev.payload.get("edited_paths") or []))
+        if not ev.content and not cmd and not edited:
             continue
-        tokens = _tokenize(safe)
+        safe, blocked = _safe_event_text(ev.content or "", is_tool=is_tool)
+        if blocked:
+            continue
+        searchable = "\n".join(p for p in (cmd, edited, safe or "") if p)
+        if not searchable:
+            continue
+        tokens = _tokenize(searchable)
         if not tokens:
             continue
         counts = Counter(tokens)
-        if not any(t in counts for t in q_terms) and q_low not in safe.casefold():
+        if not any(t in counts for t in q_terms) and q_low not in searchable.casefold():
             continue
-        docs.append((ev, safe, counts, len(tokens)))
+        docs.append((ev, searchable, counts, len(tokens)))
         for term in set(q_terms) & counts.keys():
             df[term] += 1
 

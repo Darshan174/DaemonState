@@ -12,7 +12,13 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 from daemonstate.compiler import DEFAULT_TOKEN_BUDGET, compile_handoff
-from daemonstate.git_store import GitStoreError, list_checkpoints, load_checkpoint, resolve_git_root
+from daemonstate.git_store import (
+    GitStoreError,
+    list_checkpoints,
+    load_checkpoint,
+    load_recent_checkpoints,
+    resolve_git_root,
+)
 from daemonstate.parsers import ALL_PROVIDERS, discover_latest_session
 from daemonstate.search import read_event_excerpt, search_transcript
 
@@ -173,28 +179,32 @@ def _compile_or_load(
 
     providers = (provider,) if provider else None
     transcript = discover_latest_session(root, providers=providers)
-    prior: dict[str, Any] | None = None
+    priors: list[dict[str, Any]] = []
     if include_branch_history:
         try:
-            prior = load_checkpoint(root)
+            priors = load_recent_checkpoints(
+                root,
+                limit=5,
+                exclude_session_id=transcript.session_id if transcript else None,
+            )
         except GitStoreError:
-            prior = None
+            priors = []
 
     if transcript is None:
-        if prior is not None:
-            return {"ok": True, "source": "git_checkpoint_fallback", **prior}
+        if priors:
+            return {"ok": True, "source": "git_checkpoint_fallback", **priors[0]}
         return {
             "ok": False,
             "error": {
                 "code": "not_found",
-                "message": f"No local Claude Code, Codex, OpenCode, or Cursor session found for {root}",
+                "message": f"No local Claude Code, Codex, OpenCode, Cursor, or Antigravity session found for {root}",
             },
         }
     pack = compile_handoff(
         transcript,
         repo_path=root,
         token_budget=token_budget,
-        prior_checkpoint=prior,
+        prior_checkpoints=priors,
     )
     return {"ok": True, "source": "live_session", **pack.to_dict()}
 

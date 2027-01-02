@@ -16,12 +16,14 @@ from daemonstate.git_store import (
     current_branch,
     list_checkpoints,
     load_checkpoint,
+    load_recent_checkpoints,
     resolve_git_root,
     save_checkpoint,
 )
 from daemonstate.hooks import install_hooks, run_doctor, run_hook
 from daemonstate.models import SessionTranscript
 from daemonstate.parsers import ALL_PROVIDERS, discover_latest_session, discover_sessions
+from daemonstate.parsers.antigravity import parse_antigravity_file
 from daemonstate.parsers.claude import parse_claude_file
 from daemonstate.parsers.codex import parse_codex_file
 from daemonstate.parsers.cursor import parse_cursor_file
@@ -52,7 +54,8 @@ def _load_explicit_file(path_str: str, provider: str | None) -> SessionTranscrip
         [parse_claude_file] if provider == "claude"
         else [parse_codex_file] if provider == "codex"
         else [parse_cursor_file] if provider == "cursor"
-        else [parse_codex_file, parse_claude_file, parse_cursor_file]
+        else [parse_antigravity_file] if provider == "antigravity"
+        else [parse_codex_file, parse_claude_file, parse_cursor_file, parse_antigravity_file]
     )
     for parser in parsers:
         parsed = parser(path)
@@ -86,7 +89,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         wrote_mcp = str(mcp_path)
 
-    hooks_info = install_hooks(root, scope="project") if args.install_hooks else None
+    hooks_info = install_hooks(root, scope="project", target="all") if args.install_hooks else None
     payload = {
         "repo_root": str(root),
         "discovered_sessions": len(sessions),
@@ -125,19 +128,19 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             print(f"No local Claude Code, Codex, OpenCode, or Cursor session found for {root}.", file=sys.stderr)
             return 1
 
-    prior = None
+    priors: list[dict[str, Any]] = []
     if not args.no_chain:
         try:
-            prior = load_checkpoint(root)
+            priors = load_recent_checkpoints(root, limit=5, exclude_session_id=transcript.session_id)
         except GitStoreError:
-            prior = None
+            priors = []
 
     pack = compile_handoff(
         transcript,
         repo_path=root,
         token_budget=args.budget,
         include_repo_map=not args.no_repo_map,
-        prior_checkpoint=prior,
+        prior_checkpoints=priors,
     )
 
     saved_ref: dict[str, str] | None = None
@@ -250,18 +253,22 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_install_hooks(args: argparse.Namespace) -> int:
-    info = install_hooks(_repo_root(args.repo), scope=args.scope)
+    info = install_hooks(_repo_root(args.repo), scope=args.scope, target=args.target)
     if args.json:
         print(json.dumps(info, indent=2))
         return 0
-    state = "Installed" if info["changed"] else "Already installed"
-    print(f"{state} Claude Code hooks ({', '.join(info['active_hooks'])}) in {info['settings_path']}")
+    for d in info["details"]:
+        state = f"Installed ({', '.join(d['installed'])})" if d["changed"] else "Already configured"
+        print(f"  [{d['target']}] {state} -> {d['path']}")
     return 0
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
-    result = run_hook(args.event, repo_path=args.repo)
-    if result:
+    result = run_hook(args.event, repo_path=args.repo, output_format=args.format)
+    if isinstance(result, str):
+        if result:
+            print(result)
+    elif result:
         print(json.dumps(result))
     return 0
 
@@ -280,7 +287,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Live compile:    {report['compile_ms']}ms (0 LLM calls)")
     print(f"  Git checkpoints: {report['checkpoints_saved']} saved")
     print(f"  .mcp.json:       {'configured' if report['mcp_json_configured'] else 'not configured (run daemonstate init --write-mcp)'}")
-    print(f"  Claude hooks:    {'configured' if report['claude_hooks_configured'] else 'not configured (run daemonstate install-hooks)'}")
+    hook_state = ", ".join(
+        h for h, ok in (
+            ("claude", report["claude_hooks_configured"]),
+            ("antigravity", report["antigravity_hooks_configured"]),
+            ("cursor", report["cursor_hooks_configured"]),
+        ) if ok
+    ) or "none (run daemonstate install-hooks --target all)"
+    print(f"  Continuity hooks: {hook_state}")
     return 0
 
 
@@ -336,15 +350,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--json", action="store_true")
     p_sr.set_defaults(func=cmd_search)
 
-    p_ih = sub.add_parser("install-hooks", help="Idempotently install Claude Code PreCompact & SessionStart hooks.")
+    p_ih = sub.add_parser("install-hooks", help="Idempotently install continuity hooks & rules across harnesses.")
     p_ih.add_argument("--repo", default=".")
     p_ih.add_argument("--scope", choices=["project", "user"], default="project")
+    p_ih.add_argument("--target", choices=["all", "claude", "antigravity", "cursor", "agents"], default="all")
     p_ih.add_argument("--json", action="store_true")
     p_ih.set_defaults(func=cmd_install_hooks)
 
-    p_hk = sub.add_parser("hook", help="Internal lifecycle hook entrypoint (pre-compact | session-start).")
-    p_hk.add_argument("event", choices=["pre-compact", "session-start"])
+    p_hk = sub.add_parser("hook", help="Internal lifecycle hook entrypoint (pre-compact | stop | session-start).")
+    p_hk.add_argument("event", choices=["pre-compact", "stop", "session-start"])
     p_hk.add_argument("--repo", default=None)
+    p_hk.add_argument("--format", choices=["claude", "plain"], default="claude")
     p_hk.set_defaults(func=cmd_hook)
 
     p_doc = sub.add_parser("doctor", help="Diagnose harnesses, hooks, MCP config, and live compile speed.")

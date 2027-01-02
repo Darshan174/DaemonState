@@ -40,7 +40,30 @@ _CONTROL_BLOCK = re.compile(
     r"<(system-reminder|environment_context|INSTRUCTIONS|permissions instructions)\b[^>]*>[\s\S]*?</\1>",
     re.I,
 )
+_PR_REF = re.compile(r"(?:/pull/(\d+)|PR\s*#(\d+))", re.I)
 _COMPACTION = "This session is being continued from a previous conversation that ran out of context."
+_GIT_COMMIT_OUT = re.compile(r"^\[([^\s\]]+)\s+([0-9a-f]{7,40})\]\s+(.+)$", re.M)
+_GIT_PUSH_BRANCH = re.compile(r"(?:->|set up to track.*?'origin/)\s*([A-Za-z0-9._/-]+)", re.I)
+_GIT_CHECKOUT_CMD = re.compile(r"\bgit\s+(?:checkout\s+-[bB]|switch\s+-[cC]|checkout|switch)\s+([A-Za-z0-9._/-]+)(?:\s|$)")
+_GIT_FILE_EXT = re.compile(r"\.(?:py|ts|tsx|js|jsx|json|md|yml|yaml|toml|txt|sh|go|rs|swift)$", re.I)
+def _record_git_facts(session_git: dict[str, Any], cmd_str: str, out_str: str) -> None:
+    if " -- " not in cmd_str:
+        co = _GIT_CHECKOUT_CMD.search(cmd_str)
+        if co and not co.group(1).startswith("-") and not _GIT_FILE_EXT.search(co.group(1)):
+            session_git["branches"].append(co.group(1))
+    if "git commit" in cmd_str:
+        cm = _GIT_COMMIT_OUT.search(out_str)
+        if cm:
+            session_git["branches"].append(cm.group(1))
+            session_git["commits"].append(f"{cm.group(2)[:7]} ({cm.group(1)}): {cm.group(3)[:60]}")
+    if "git push" in cmd_str:
+        pm = _GIT_PUSH_BRANCH.search(out_str)
+        if pm and not _GIT_FILE_EXT.search(pm.group(1)):
+            session_git["branches"].append(pm.group(1))
+    for m in _PR_REF.finditer(out_str):
+        pr = f"#{m.group(1) or m.group(2)}"
+        if pr not in session_git["prs"]:
+            session_git["prs"].append(pr)
 
 
 def _decode_json_if_possible(text: str) -> Any:
@@ -59,10 +82,8 @@ def _extract_fields(event: SessionEvent, *, decoded: Any = None):
         return
     if event.event_type == "user_request" and event.role == "user":
         clean = authored_request(event)
-        if clean:
-            offset = text.find(clean)
-            if offset >= 0:
-                yield "content", clean, offset
+        if clean and (offset := text.find(clean)) >= 0:
+            yield "content", clean, offset
         return
     if event.event_type == "assistant_update" and event.role == "assistant":
         yield "content", text, 0
@@ -71,6 +92,7 @@ def _extract_fields(event: SessionEvent, *, decoded: Any = None):
         return
     if isinstance(decoded, (dict, list)):
         found = False
+        keys = {"text", "output", "stdout", "stderr", "completed", "result", "message"}
 
         def visit(value: Any, path: list[Any], depth: int = 0):
             if depth > 8:
@@ -78,9 +100,7 @@ def _extract_fields(event: SessionEvent, *, decoded: Any = None):
             if isinstance(value, dict):
                 for key, item in value.items():
                     loc = [*path, key]
-                    if isinstance(item, str) and key in {
-                        "text", "output", "stdout", "stderr", "completed", "result", "message"
-                    }:
+                    if isinstance(item, str) and key in keys:
                         yield "content.json:" + json.dumps(loc, separators=(",", ":")), item, 0
                     elif isinstance(item, (dict, list)):
                         yield from visit(item, loc, depth + 1)
@@ -212,6 +232,9 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
     file_edits: list[tuple[int, list[str]]] = []
     eligible = sensitive = injections = unattributed = 0
     final_assistant_id: str | None = None
+    final_assistant_text: str | None = None
+    final_assistant_seq: int | None = None
+    session_git: dict[str, Any] = {"branches": [], "commits": [], "prs": []}
 
     for event in ordered:
         payload = linker.observe(event)
@@ -226,7 +249,15 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
             if redact_text(text) == text and prompt_injection_risk(text) < INJECTION_RISK_LIMIT:
                 timeline.assistant(event, text)
                 final_assistant_id = event.event_id
+                final_assistant_text = text
+                final_assistant_seq = event.sequence_number
+                for m in _PR_REF.finditer(text):
+                    pr = f"#{m.group(1) or m.group(2)}"
+                    if pr not in session_git["prs"]:
+                        session_git["prs"].append(pr)
         record = _command_record(event, payload)
+        if record is not None:
+            _record_git_facts(session_git, record["command"], str(payload.get("async_result_output") or event.content or ""))
         payload.pop("async_result_output", None)
         if record is not None:
             command_runs[record["command_key"]].append(record)
@@ -322,15 +353,10 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         if not latest["verification_check"] or latest["status"] != "failed" or not fam:
             continue
         ident = parse_check_command(latest["normalized_command"], latest["cwd"])
-        covering = next(
-            (
-                run
-                for run, later_id in passing_by_family.get(fam, ())
-                if run["source_sequence_number"] > latest["source_sequence_number"]
-                and covers_check(later_id, ident)
-            ),
-            None,
-        )
+        covering = next((
+            run for run, later_id in passing_by_family.get(fam, ())
+            if run["source_sequence_number"] > latest["source_sequence_number"] and covers_check(later_id, ident)
+        ), None)
         if covering is not None:
             latest.update(capture_state="superseded", pinned=False, coverage_result=dict(covering))
 
@@ -338,25 +364,18 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         latest = latest_by_key.get(span.get("command_key", ""))
         if latest is not None:
             eff = latest.get("coverage_result") or latest
-            span["command_state"] = (
-                "latest_at_capture" if span["source_event_id"] == eff["source_event_id"] else "superseded"
-            )
-            span["latest_result_status"] = eff["status"]
-            span["latest_result_event_id"] = eff["source_event_id"]
+            span["command_state"] = "latest_at_capture" if span["source_event_id"] == eff["source_event_id"] else "superseded"
+            span["latest_result_status"], span["latest_result_event_id"] = eff["status"], eff["source_event_id"]
 
-    limitations: list[str] = []
-    if eligible > MAX_RECENT_EVENTS:
-        limitations.append(
-            f"Excerpt selection used newest {MAX_RECENT_EVENTS} events; timeline and check linking scanned all {len(ordered)} events."
-        )
-    if sensitive:
-        limitations.append(f"{sensitive} source field(s) matching secret-redaction rules were omitted.")
-    if injections:
-        limitations.append(f"{injections} tool-output excerpt(s) containing prompt-injection signals were omitted.")
-    if unattributed:
-        limitations.append(f"{unattributed} command result(s) had no command identity.")
+    limitations = [
+        *([] if eligible <= MAX_RECENT_EVENTS else [f"Excerpt selection used newest {MAX_RECENT_EVENTS} events; timeline and check linking scanned all {len(ordered)} events."]),
+        *([] if not sensitive else [f"{sensitive} source field(s) matching secret-redaction rules were omitted."]),
+        *([] if not injections else [f"{injections} tool-output excerpt(s) containing prompt-injection signals were omitted."]),
+        *([] if not unattributed else [f"{unattributed} command result(s) had no command identity."]),
+    ]
 
     edited_files = sorted({p for _, paths in file_edits for p in paths})
+    session_git["branches"] = list(dict.fromkeys(session_git["branches"]))
     return {
         "scanned_events": len(ordered),
         "reviewed_events": min(eligible, MAX_RECENT_EVENTS),
@@ -370,5 +389,11 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         "timeline": timeline.to_dict(),
         "spans": spans,
         "edited_files": edited_files,
+        "session_git": session_git,
+        "final_assistant": (
+            {"event_id": final_assistant_id, "sequence_number": final_assistant_seq, "text": final_assistant_text}
+            if final_assistant_id and final_assistant_text
+            else None
+        ),
         "limitations": limitations,
     }
