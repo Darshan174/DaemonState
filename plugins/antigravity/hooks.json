@@ -7,6 +7,13 @@
         "timeout": 5
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "daemonstate hook prompt-recall --format antigravity",
+        "timeout": 3
+      }
+    ],
     "Stop": [
       {
         "type": "command",

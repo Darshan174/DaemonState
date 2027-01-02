@@ -125,6 +125,75 @@ def search_transcript(
     }
 
 
+def search_sessions(
+    transcripts: list[SessionTranscript],
+    query: str,
+    *,
+    limit: int = 8,
+    token_budget: int = 1_200,
+    max_excerpt_chars: int = 600,
+) -> dict[str, Any]:
+    """Token-budgeted BM25 + literal search across multiple repo sessions with self-echo filtering."""
+    clean_query = query.strip()
+    if not clean_query or not transcripts:
+        return {
+            "query": query,
+            "sessions_searched": [],
+            "token_budget": token_budget,
+            "estimated_tokens": 0,
+            "total_matches": 0,
+            "results": [],
+        }
+
+    q_norm = " ".join(clean_query.casefold().split())
+    combined: list[dict[str, Any]] = []
+    seen_sha: set[str] = set()
+    for idx, transcript in enumerate(transcripts):
+        res = search_transcript(transcript, clean_query, limit=limit, max_excerpt_chars=max_excerpt_chars)
+        for item in res.get("results") or []:
+            ex_norm = " ".join(str(item.get("excerpt") or "").casefold().split())
+            # Suppress exact self-echo of the query in the newest active session
+            if idx == 0 and item.get("event_type") == "user_request" and (ex_norm == q_norm or ex_norm.endswith(q_norm) and len(ex_norm) <= len(q_norm) + 24):
+                continue
+            sha = str(item.get("excerpt_sha256") or "")
+            if sha and sha in seen_sha:
+                continue
+            if sha:
+                seen_sha.add(sha)
+            boost = 0.6 if item.get("event_type") in {"user_request", "assistant_update", "file_edit"} else 0.0
+            recency = max(0.0, 0.25 - 0.05 * idx)
+            combined.append({
+                **item,
+                "provider": transcript.provider,
+                "session_id": transcript.session_id,
+                "score": round(float(item["score"]) + boost + recency, 3),
+            })
+
+    combined.sort(key=lambda r: (-float(r["score"]), -int(r["sequence_number"]), str(r["event_id"])))
+    max_chars = max(400, int(token_budget) * 4)
+    packed: list[dict[str, Any]] = []
+    used_chars = 0
+    for item in combined:
+        if len(packed) >= max(1, min(limit, 25)):
+            break
+        size = len(str(item.get("excerpt") or "")) + 140
+        if packed and used_chars + size > max_chars:
+            continue
+        packed.append(item)
+        used_chars += size
+
+    return {
+        "query": clean_query,
+        "sessions_searched": [
+            {"provider": s.provider, "session_id": s.session_id} for s in transcripts
+        ],
+        "token_budget": int(token_budget),
+        "estimated_tokens": max(0, (used_chars + 3) // 4),
+        "total_matches": len(combined),
+        "results": packed,
+    }
+
+
 def read_event_excerpt(
     transcript: SessionTranscript,
     event_id: str,

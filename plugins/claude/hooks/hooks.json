@@ -1,5 +1,5 @@
 {
-  "description": "Auto-checkpoint hidden Git refs on PreCompact/Stop and inject verified state on SessionStart.",
+  "description": "Auto-checkpoint hidden Git refs on PreCompact/Stop, inject verified state on SessionStart, and attach matched prior turns on UserPromptSubmit.",
   "hooks": {
     "PreCompact": [
       {
@@ -31,6 +31,17 @@
             "type": "command",
             "command": "daemonstate hook session-start",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "daemonstate hook prompt-recall",
+            "timeout": 3
           }
         ]
       }

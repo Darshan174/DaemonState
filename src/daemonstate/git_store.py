@@ -38,6 +38,8 @@ def _run_git(
 
 def resolve_git_root(path: str | Path = ".") -> Path:
     target = Path(path).expanduser().resolve()
+    if (target / ".git").is_dir():
+        return target
     proc = _run_git(target, ["rev-parse", "--show-toplevel"])
     if proc.returncode != 0:
         raise GitStoreError(f"Not inside a Git repository: {target}")
@@ -118,6 +120,52 @@ def load_checkpoint(
     return data if isinstance(data, dict) else None
 
 
+def _batch_load_blobs(root: Path, oids: list[str]) -> dict[str, dict[str, Any]]:
+    """Load multiple checkpoint JSON blobs in one `git cat-file --batch` call."""
+    if not oids:
+        return {}
+    stdin = ("\n".join(oids) + "\n").encode("utf-8")
+    proc = _run_git(root, ["cat-file", "--batch"], input_bytes=stdin)
+    if proc.returncode != 0:
+        return {}
+    buf = proc.stdout
+    pos = 0
+    loaded: dict[str, dict[str, Any]] = {}
+    for _ in oids:
+        nl = buf.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = buf[pos:nl].decode("utf-8", "replace").strip().split()
+        pos = nl + 1
+        if len(header) < 3 or header[1] == "missing":
+            continue
+        oid, _obj_type, size = header[0], header[1], int(header[2])
+        raw = buf[pos : pos + size]
+        pos += size + 1  # trailing newline after blob payload
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                loaded[oid] = data
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return loaded
+
+
+def _list_checkpoint_refs(root: Path, branch: str | None) -> list[tuple[str, str]]:
+    pattern = f"{REF_PREFIX}/{_safe_branch_slug(branch)}" if branch else REF_PREFIX
+    proc = _run_git(root, ["for-each-ref", "--format=%(refname) %(objectname)", pattern])
+    if proc.returncode != 0:
+        return []
+    pairs: list[tuple[str, str]] = []
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and not parts[0].endswith("/latest"):
+            pairs.append((parts[0], parts[1]))
+    # Ref leaf starts with UTC stamp YYYYMMDDTHHMMSSZ-xxxxxxxx -> newest first without reading blobs
+    pairs.sort(key=lambda item: item[0].rsplit("/", 1)[-1], reverse=True)
+    return pairs
+
+
 def list_checkpoints(
     repo_path: str | Path,
     *,
@@ -126,22 +174,11 @@ def list_checkpoints(
 ) -> list[dict[str, Any]]:
     """List saved hidden-ref checkpoints for a branch (or all branches when branch is None)."""
     root = resolve_git_root(repo_path)
-    pattern = f"{REF_PREFIX}/{_safe_branch_slug(branch)}" if branch else REF_PREFIX
-    proc = _run_git(
-        root,
-        ["for-each-ref", "--format=%(refname) %(objectname)", pattern],
-    )
-    if proc.returncode != 0:
-        return []
+    pairs = _list_checkpoint_refs(root, branch)[: max(limit * 2, 20)]
+    blobs = _batch_load_blobs(root, [oid for _ref, oid in pairs])
     entries: list[dict[str, Any]] = []
-    for line in proc.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.strip().split()
-        if len(parts) != 2:
-            continue
-        ref_name, oid = parts
-        if ref_name.endswith("/latest"):
-            continue
-        data = load_checkpoint(root, ref=ref_name)
+    for ref_name, oid in pairs:
+        data = blobs.get(oid)
         if not data:
             continue
         entries.append({
@@ -169,22 +206,26 @@ def load_recent_checkpoints(
     """Load the newest distinct-session checkpoints on a branch for cross-day memory rollup."""
     root = resolve_git_root(repo_path)
     target_branch = branch or current_branch(root)
-    refs = list_checkpoints(root, branch=target_branch, limit=limit * 4)
+    pairs = _list_checkpoint_refs(root, target_branch)[: max(limit * 6, 24)]
+    blobs = _batch_load_blobs(root, [oid for _ref, oid in pairs])
+    ordered = sorted(
+        (blobs[oid] for _ref, oid in pairs if oid in blobs),
+        key=lambda d: str(d.get("saved_at_utc") or ""),
+        reverse=True,
+    )
     seen_sessions: set[str] = set()
     if exclude_session_id:
         seen_sessions.add(exclude_session_id)
     loaded: list[dict[str, Any]] = []
-    for item in refs:
-        sid = str(item.get("session_id") or "")
+    for payload in ordered:
+        sid = str(payload.get("session_id") or "")
         if sid and sid in seen_sessions:
             continue
-        payload = load_checkpoint(root, ref=item["ref"])
-        if payload:
-            if sid:
-                seen_sessions.add(sid)
-            loaded.append(payload)
-            if len(loaded) >= limit:
-                break
+        if sid:
+            seen_sessions.add(sid)
+        loaded.append(payload)
+        if len(loaded) >= limit:
+            break
     return loaded
 
 

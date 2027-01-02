@@ -163,7 +163,7 @@ async def test_hooks_doctor_and_mcp_progressive_disclosure(tmp_path: Path, monke
     # Idempotent hook installation
     first = install_hooks(repo, scope="project")
     assert first["changed"] is True
-    assert set(first["installed"]) == {"PreCompact", "Stop", "SessionStart"}
+    assert set(first["installed"]) == {"PreCompact", "Stop", "SessionStart", "UserPromptSubmit"}
     second = install_hooks(repo, scope="project")
     assert second["changed"] is False
 

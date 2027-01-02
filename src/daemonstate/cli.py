@@ -326,8 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ih.add_argument("--json", action="store_true")
     p_ih.set_defaults(func=cmd_install_hooks)
 
-    p_hk = sub.add_parser("hook", help="Internal lifecycle hook entrypoint (pre-compact | stop | session-start).")
-    p_hk.add_argument("event", choices=["pre-compact", "stop", "session-start"])
+    p_hk = sub.add_parser("hook", help="Internal lifecycle hook entrypoint (pre-compact | stop | session-start | prompt-recall).")
+    p_hk.add_argument("event", choices=["pre-compact", "stop", "session-start", "prompt-recall"])
     p_hk.add_argument("--repo", default=None)
     p_hk.add_argument("--format", choices=["claude", "antigravity", "plain"], default="claude")
     p_hk.set_defaults(func=cmd_hook)

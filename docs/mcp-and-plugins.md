@@ -15,11 +15,11 @@ DaemonState exposes two agent-facing integrations on top of the same determinist
 
 | Tool | Required Args | Optional Args | Purpose |
 | --- | --- | --- | --- |
-| `get_session_context` | — | `repo_path`, `provider`, `token_budget` (default `4000`), `use_saved_checkpoint`, `include_branch_history` (default `true`) | Compiles the verified 4K handoff pack from the newest local Antigravity, Claude Code, Codex, OpenCode, or Cursor session (or loads the latest hidden Git-ref checkpoint), including prior branch rollup, stale-check & drift warnings, and an omitted-history index. |
-| `get_latest_checks` | — | `repo_path`, `provider` | Returns deterministic verification check states with async poll linking, piped `exit 0` rejection, 6-runner monotonic supersession, and `stale_after_edit` flags. |
-| `get_pinned_constraints` | — | `repo_path`, `provider` | Returns all user requests and active explicit constraints scanned across 100% of the capture (resolved for mid-session overrides). |
-| `search_session` | `query` | `repo_path`, `provider`, `limit` (default `8`, max `25`) | Runs zero-LLM BM25 + literal search across 100% of the local transcript (including omitted history) with secret & injection gating. |
-| `get_event_excerpt` | `event_id` | `repo_path`, `provider`, `start_char` (default `0`), `max_chars` (default `4000`, max `16000`) | Paginated character-offset drill-down into any specific omitted `event_id` or full traceback (`next_start_char` until `null`). |
+| `get_session_context` | — | `repo_path`, `provider`, `session_id`, `checkpoint_ref`, `token_budget` (default `4000`), `use_saved_checkpoint`, `include_branch_history` (default `true`) | Compiles the verified 4K handoff pack from the newest (or specified) local Antigravity, Claude Code, Codex, OpenCode, or Cursor session, or loads a hidden Git-ref checkpoint, including prior branch rollup, stale-check & drift warnings, and an omitted-history index. |
+| `get_latest_checks` | — | `repo_path`, `provider`, `session_id` | Returns deterministic verification check states with async poll linking, piped `exit 0` rejection, 6-runner monotonic supersession, and `stale_after_edit` flags. |
+| `get_pinned_constraints` | — | `repo_path`, `provider`, `session_id` | Returns all user requests and active explicit constraints scanned across 100% of the capture (resolved for mid-session overrides). |
+| `search_session` | `query` | `repo_path`, `provider`, `session_id`, `scope` (`all` \| `previous` \| `latest`), `token_budget` (default `1200`), `limit` (default `8`, max `25`) | Runs zero-LLM token-budgeted BM25 + literal search across recent repo sessions (including prior sessions and omitted history) with self-echo suppression and secret & injection gating. |
+| `get_event_excerpt` | `event_id` | `repo_path`, `provider`, `session_id`, `start_char` (default `0`), `max_chars` (default `4000`, max `16000`) | Paginated character-offset drill-down into any specific omitted `event_id` across recent repo sessions (`next_start_char` until `null`). |
 | `list_checkpoints` | — | `repo_path`, `branch`, `limit` (default `10`, max `100`) | Lists immutable checkpoints stored in hidden Git refs (`refs/daemonstate/checkpoints/*`). |
 
 ### Progressive Disclosure Workflow
@@ -55,9 +55,9 @@ Each harness gets a spec-valid, self-contained plugin directory so users don't h
 
 | Harness | Plugin Directory | Marketplace Manifest | What's Inside |
 | --- | --- | --- | --- |
-| **Claude Code** | [`plugins/claude/`](../plugins/claude/) | [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json) | `.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json` (`PreCompact`/`Stop`/`SessionStart`), 4 skills |
-| **Antigravity** | [`plugins/antigravity/`](../plugins/antigravity/) | — | `plugin.json`, `mcp_config.json`, `hooks.json` (camelCase protojson `SessionStart`/`Stop`), `rules/daemonstate-continuity.md`, 4 skills |
-| **Cursor** | [`plugins/cursor/`](../plugins/cursor/) | [`.cursor-plugin/marketplace.json`](../.cursor-plugin/marketplace.json) | `plugin.json`, `.mcp.json`, `hooks/hooks.json` (`sessionStart`/`stop`), `rules/daemonstate-continuity.mdc`, 4 skills |
+| **Claude Code** | [`plugins/claude/`](../plugins/claude/) | [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json) | `.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json` (`PreCompact`/`Stop`/`SessionStart`/`UserPromptSubmit`), 4 skills |
+| **Antigravity** | [`plugins/antigravity/`](../plugins/antigravity/) | — | `plugin.json`, `mcp_config.json`, `hooks.json` (camelCase protojson `SessionStart`/`PreInvocation`/`Stop`), `rules/daemonstate-continuity.md`, 4 skills |
+| **Cursor** | [`plugins/cursor/`](../plugins/cursor/) | [`.cursor-plugin/marketplace.json`](../.cursor-plugin/marketplace.json) | `plugin.json`, `.mcp.json`, `hooks/hooks.json` (`sessionStart`/`beforeSubmitPrompt`/`stop`), `rules/daemonstate-continuity.mdc`, 4 skills |
 
 ### Included Slash-Skills (All 3 Plugins + Root [`skills/`](../skills/))
 

@@ -230,6 +230,34 @@ def discover_sessions(
     return found[:limit]
 
 
+def discover_work_sessions(
+    repo_path: str | Path | None = None,
+    *,
+    providers: Iterable[str] | None = None,
+    limit: int = 5,
+    all_repos: bool = False,
+    claude_home: str | Path | None = None,
+    codex_home: str | Path | None = None,
+    opencode_home: str | Path | None = None,
+    cursor_home: str | Path | None = None,
+    antigravity_home: str | Path | None = None,
+) -> list[SessionTranscript]:
+    """Return newest repo sessions skipping short recap-only chats when work sessions exist."""
+    sessions = discover_sessions(
+        repo_path,
+        providers=providers,
+        limit=max(limit * 3, 10),
+        all_repos=all_repos,
+        claude_home=claude_home,
+        codex_home=codex_home,
+        opencode_home=opencode_home,
+        cursor_home=cursor_home,
+        antigravity_home=antigravity_home,
+    )
+    work = [s for s in sessions if not is_recap_only_session(s)]
+    return (work or sessions)[:limit]
+
+
 def discover_latest_session(
     repo_path: str | Path | None = None,
     *,
@@ -241,10 +269,10 @@ def discover_latest_session(
     cursor_home: str | Path | None = None,
     antigravity_home: str | Path | None = None,
 ) -> SessionTranscript | None:
-    sessions = discover_sessions(
+    sessions = discover_work_sessions(
         repo_path,
         providers=providers,
-        limit=5,
+        limit=1,
         all_repos=all_repos,
         claude_home=claude_home,
         codex_home=codex_home,
@@ -252,7 +280,4 @@ def discover_latest_session(
         cursor_home=cursor_home,
         antigravity_home=antigravity_home,
     )
-    for session in sessions:
-        if not is_recap_only_session(session):
-            return session
     return sessions[0] if sessions else None

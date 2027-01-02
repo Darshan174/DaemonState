@@ -64,7 +64,7 @@ def test_all_plugin_bundles_are_spec_valid_and_portable():
     cmcp = json.loads((croot / ".mcp.json").read_text())
     assert cmcp["mcpServers"]["daemonstate"]["args"] == ["mcp"]
     chooks = json.loads((croot / "hooks" / "hooks.json").read_text())["hooks"]
-    assert {"PreCompact", "Stop", "SessionStart"} <= set(chooks)
+    assert {"PreCompact", "Stop", "SessionStart", "UserPromptSubmit"} <= set(chooks)
 
     # 3. Antigravity plugin bundle
     aroot = REPO_ROOT / "plugins" / "antigravity"
@@ -72,6 +72,7 @@ def test_all_plugin_bundles_are_spec_valid_and_portable():
     assert json.loads((aroot / "mcp_config.json").read_text())["mcpServers"]["daemonstate"]["args"] == ["mcp"]
     ahooks = json.loads((aroot / "hooks.json").read_text())["daemonstate-continuity"]
     assert "--format antigravity" in ahooks["SessionStart"][0]["command"]
+    assert "--format antigravity" in ahooks["PreInvocation"][0]["command"]
     assert "--format antigravity" in ahooks["Stop"][0]["command"]
     assert "trigger: always_on" in (aroot / "rules" / "daemonstate-continuity.md").read_text()
 
@@ -80,7 +81,7 @@ def test_all_plugin_bundles_are_spec_valid_and_portable():
     assert json.loads((kroot / "plugin.json").read_text())["name"] == "daemonstate"
     assert json.loads((kroot / ".mcp.json").read_text())["mcpServers"]["daemonstate"]["args"] == ["mcp"]
     khooks = json.loads((kroot / "hooks" / "hooks.json").read_text())
-    assert khooks["version"] == 1 and {"sessionStart", "stop"} <= set(khooks["hooks"])
+    assert khooks["version"] == 1 and {"sessionStart", "beforeSubmitPrompt", "stop"} <= set(khooks["hooks"])
     assert "alwaysApply: true" in (kroot / "rules" / "daemonstate-continuity.mdc").read_text()
 
     # 5. All 4 slash skills exist inside every plugin bundle and contain zero machine-local paths

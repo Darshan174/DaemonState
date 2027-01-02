@@ -6,6 +6,11 @@
         "command": "daemonstate hook session-start --format plain"
       }
     ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "daemonstate hook prompt-recall --format plain"
+      }
+    ],
     "stop": [
       {
         "command": "daemonstate hook stop"

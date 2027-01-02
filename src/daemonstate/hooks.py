@@ -24,6 +24,7 @@ from daemonstate.doctor import (
 )
 from daemonstate.git_store import (
     GitStoreError,
+    list_checkpoints,
     load_checkpoint,
     load_recent_checkpoints,
     resolve_git_root,
@@ -32,6 +33,7 @@ from daemonstate.git_store import (
 from daemonstate.parsers import _ts_epoch, discover_latest_session, is_recap_only_session
 from daemonstate.parsers.antigravity import parse_antigravity_file
 from daemonstate.parsers.claude import parse_claude_file
+from daemonstate.recall import mark_recall_active, recall_prompt_context
 
 _AGENTS_END = "<!-- daemonstate:continuity:end -->"
 _AFFIRMATION_RULE = (
@@ -39,8 +41,9 @@ _AFFIRMATION_RULE = (
     "`get_session_context` (if not already injected by a SessionStart hook). On your first "
     "reply, open with a 2-line **Resumed** confirmation stating: (1) which prior session/branch "
     "you continued from, (2) active failing/stale checks and highest-priority user constraints "
-    "(higher event # wins on conflict), and (3) your immediate next step. Use `search_session` "
-    "or `get_event_excerpt` for omitted details instead of guessing."
+    "(higher event # wins on conflict), and (3) your immediate next step. When shifting to an "
+    "earlier topic not detailed in the opening brief, use `search_session` or `get_event_excerpt` "
+    "across prior sessions instead of guessing."
 )
 
 __all__ = [
@@ -68,6 +71,7 @@ def _install_claude(root: Path, scope: str, cmd: str) -> dict[str, Any]:
         ("PreCompact", None, "pre-compact", f"{cmd} hook pre-compact"),
         ("Stop", None, "stop", f"{cmd} hook stop"),
         ("SessionStart", "startup|resume|compact|clear", "session-start", f"{cmd} hook session-start"),
+        ("UserPromptSubmit", None, "prompt-recall", f"{cmd} hook prompt-recall"),
     )
     for ev, matcher, sub, full_cmd in specs:
         lst = list(hooks.get(ev) or [])
@@ -90,6 +94,7 @@ def _install_antigravity(root: Path, scope: str, cmd: str) -> dict[str, Any]:
     data = load_json(hooks_path)
     desired = {
         "SessionStart": [{"type": "command", "command": f"{cmd} hook session-start --format antigravity", "timeout": 5}],
+        "PreInvocation": [{"type": "command", "command": f"{cmd} hook prompt-recall --format antigravity", "timeout": 3}],
         "Stop": [{"type": "command", "command": f"{cmd} hook stop --format antigravity", "timeout": 5}],
     }
     changed = False
@@ -98,7 +103,7 @@ def _install_antigravity(root: Path, scope: str, cmd: str) -> dict[str, Any]:
         data["daemonstate-continuity"] = desired
         write_json(hooks_path, data)
         changed = True
-        added.extend(["SessionStart", "Stop"])
+        added.extend(["SessionStart", "PreInvocation", "Stop"])
 
     rule_path = base / "rules" / "daemonstate-continuity.md"
     rule_content = f"---\ntrigger: always_on\n---\n\n# DaemonState Session Continuity\n\n{_AFFIRMATION_RULE}\n"
@@ -129,7 +134,11 @@ def _install_cursor(root: Path, scope: str, cmd: str) -> dict[str, Any]:
     data.setdefault("version", 1)
     hooks = dict(data.get("hooks") or {})
     added: list[str] = []
-    for ev, sub in (("sessionStart", "session-start --format plain"), ("stop", "stop")):
+    for ev, sub in (
+        ("sessionStart", "session-start --format plain"),
+        ("beforeSubmitPrompt", "prompt-recall --format plain"),
+        ("stop", "stop"),
+    ):
         lst = list(hooks.get(ev) or [])
         if not has_hook_cmd(lst, f"{HOOK_MARKER}{sub.split()[0]}"):
             lst.append({"command": f"{cmd} hook {sub}"})
@@ -187,7 +196,7 @@ def install_hooks(repo_path: Path, *, scope: str = "project", target: str = "cla
         "settings_path": first.get("path"),
         "changed": any(r["changed"] for r in results),
         "installed": [x for r in results for x in r["installed"]],
-        "active_hooks": ["PreCompact", "Stop", "SessionStart"],
+        "active_hooks": ["PreCompact", "Stop", "SessionStart", "PromptRecall"],
         "details": results,
     }
 
@@ -289,6 +298,7 @@ def run_hook(
 
     if event_name == "session-start":
         pack_dict: dict[str, Any] | None = None
+        ckpt_ref: str | None = None
         try:
             pack_dict = load_checkpoint(root)
         except GitStoreError:
@@ -311,16 +321,52 @@ def run_hook(
                     priors = load_recent_checkpoints(root, limit=5, exclude_session_id=live.session_id)
                 except GitStoreError:
                     priors = []
-                pack_dict = compile_handoff(
-                    live, repo_path=root, token_budget=2_500, prior_checkpoints=priors
-                ).to_dict()
+                pack = compile_handoff(live, repo_path=root, token_budget=2_500, prior_checkpoints=priors)
+                pack_dict = pack.to_dict()
+                if not is_paused(root):
+                    try:
+                        ckpt_ref = save_checkpoint(root, pack).get("ref")
+                    except GitStoreError:
+                        ckpt_ref = None
         if pack_dict is None:
             return "" if output_format == "plain" else {}
+        if ckpt_ref is None:
+            try:
+                sid = str(pack_dict.get("session_id") or "")
+                ckpt_ref = next((c["ref"] for c in list_checkpoints(root, limit=8) if c.get("session_id") == sid), None)
+            except GitStoreError:
+                ckpt_ref = None
+        cur_conv = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "") or None
+        mark_recall_active(
+            root,
+            current_session_id=cur_conv,
+            retrieved_session_id=str(pack_dict.get("session_id") or ""),
+            retrieved_provider=str(pack_dict.get("provider") or "") or None,
+            checkpoint_ref=ckpt_ref,
+        )
         text = _compact_injection(pack_dict)
         if output_format == "plain":
             return text
         if output_format == "antigravity":
             return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+
+    if event_name == "prompt-recall":
+        if is_paused(root):
+            return "" if output_format == "plain" else {}
+        inv = payload.get("invocationNum")
+        if inv is not None and int(inv) != 0:
+            return "" if output_format == "plain" else {}
+        prompt = str(payload.get("lastUserInput") or payload.get("prompt") or payload.get("userPrompt") or "")
+        cur_conv = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "") or None
+        res = recall_prompt_context(root, prompt, current_session_id=cur_conv)
+        if not res.get("matched") or not res.get("text"):
+            return "" if output_format == "plain" else {}
+        text = str(res["text"])
+        if output_format == "plain":
+            return text
+        if output_format == "antigravity":
+            return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}
 
     return {} if output_format == "antigravity" else {"ok": False, "error": f"Unknown hook event: {event_name}"}
