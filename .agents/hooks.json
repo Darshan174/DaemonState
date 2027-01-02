@@ -1,0 +1,18 @@
+{
+  "daemonstate-continuity": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/Users/darshann/.local/bin/daemonstate hook session-start --format plain",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/Users/darshann/.local/bin/daemonstate hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

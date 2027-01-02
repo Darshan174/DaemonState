@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/darshann/.local/bin/daemonstate hook pre-compact",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/darshann/.local/bin/daemonstate hook stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/darshann/.local/bin/daemonstate hook session-start",
+            "timeout": 5
+          }
+        ],
+        "matcher": "startup|resume|compact|clear"
+      }
+    ]
+  }
+}

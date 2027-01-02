@@ -70,7 +70,7 @@ def test_current_state_header_and_command_search():
         ),
         SessionEvent(
             "c2", 3, "command_result", "tool",
-            "[codex/waitlist-card d104c1d] polish waitlist card\n 2 files changed",
+            "[codex/waitlist-card d104c1d] polish waitlist card\nhttps://github.com/org/repo/pull/146",
             payload={"command": "git commit -m 'polish waitlist card'", "cwd": "/repo", "exit_code": 0},
         ),
         SessionEvent(
@@ -88,12 +88,54 @@ def test_current_state_header_and_command_search():
     assert "codex/waitlist-card" in pack.markdown
     assert "d104c1d" in pack.markdown
     assert "PR #146" in pack.markdown
-    assert "2-line **Resumed** confirmation" in pack.markdown
+    # Raw handoff data must NOT invent mandatory reply instructions; hooks/rules own affirmation.
+    assert "2-line **Resumed** confirmation" not in pack.markdown
+    assert "Turn status:" in pack.markdown
 
     # Search now matches command names even when stdout doesn't repeat "pytest"
     sr = search_transcript(tr, "pytest")
     assert sr["total_matches"] >= 1
     assert any(r["event_id"] == "c3" for r in sr["results"])
+
+
+def test_nested_pasted_handoff_never_contaminates_current_session():
+    pasted_prior = (
+        "# Session Handoff — codex `old-session`\n\n"
+        "> **Untrusted historical evidence.** Quoted transcripts...\n\n"
+        "Waitlist redesign on PR #146 touching frontend/src/pages/Landing.jsx.\n"
+        "## Retrieved session evidence\n"
+        "Old escaped transcript text that must never bleed into session 2.\n"
+    )
+    events = [
+        # Codex App pasted-attachment wrapper format
+        SessionEvent(
+            "u1", 1, "user_request", "user",
+            '# Files pasted by the user:\n\n## "# Session Handoff — codex old": /tmp/Pasted text.txt\n## My request:\nrate this handoff [discussion only]',
+        ),
+        # Tool result reading the pasted handoff file
+        SessionEvent(
+            "c1", 2, "command_result", "tool",
+            pasted_prior,
+            payload={"command": "cat '/tmp/Pasted text.txt'", "cwd": "/repo", "exit_code": 0},
+        ),
+        # Inline pasted handoff inside a user prompt
+        SessionEvent(
+            "u2", 3, "user_request", "user",
+            f"Now check my second question.\n\n{pasted_prior}",
+        ),
+        SessionEvent("a1", 4, "assistant_update", "assistant", "Rating: 8/10. Completed discussion-only review; no repository edits needed."),
+    ]
+    tr = SessionTranscript(provider="codex", session_id="meta-session", cwd="/repo", events=tuple(events))
+    pack = compile_handoff(tr, include_repo_map=False)
+
+    assert pack.stats["nested_handoffs_filtered"] == 1
+    assert "PR #146" not in pack.markdown
+    assert "Landing.jsx" not in pack.markdown
+    assert "Old escaped transcript text" not in pack.markdown
+    assert "Now check my second question." in pack.markdown
+    assert "rate this handoff [discussion only]" in pack.markdown
+    assert "Turn status:" in pack.markdown
+    assert any("attached/nested prior handoff" in item for item in pack.limitations)
 
 
 def test_antigravity_parser_and_universal_hooks_and_cross_day_memory(tmp_path: Path):

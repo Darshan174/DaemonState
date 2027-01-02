@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "/Users/darshann/.local/bin/daemonstate hook session-start --format plain"
+      }
+    ],
+    "stop": [
+      {
+        "command": "/Users/darshann/.local/bin/daemonstate hook stop"
+      }
+    ]
+  }
+}

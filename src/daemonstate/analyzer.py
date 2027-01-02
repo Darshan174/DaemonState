@@ -42,6 +42,15 @@ _CONTROL_BLOCK = re.compile(
 )
 _PR_REF = re.compile(r"(?:/pull/(\d+)|PR\s*#(\d+))", re.I)
 _COMPACTION = "This session is being continued from a previous conversation that ran out of context."
+_NESTED_HANDOFF_MARKERS = (
+    "# Session Handoff —", "# Session Handoff -", "> **Untrusted historical evidence.**",
+    "[DaemonState verified handoff", "## Retrieved session evidence",
+    "terminal-session-context", "chat-session-context",
+)
+
+
+def _is_nested_handoff_blob(text: str) -> bool:
+    return bool(text) and any(m in text for m in _NESTED_HANDOFF_MARKERS)
 _GIT_COMMIT_OUT = re.compile(r"^\[([^\s\]]+)\s+([0-9a-f]{7,40})\]\s+(.+)$", re.M)
 _GIT_PUSH_BRANCH = re.compile(r"(?:->|set up to track.*?'origin/)\s*([A-Za-z0-9._/-]+)", re.I)
 _GIT_CHECKOUT_CMD = re.compile(r"\bgit\s+(?:checkout\s+-[bB]|switch\s+-[cC]|checkout|switch)\s+([A-Za-z0-9._/-]+)(?:\s|$)")
@@ -184,19 +193,11 @@ def _command_record(event: SessionEvent, payload: Mapping[str, Any]) -> dict[str
         piped=identity.piped,
     )
     return {
-        "command_key": identity.key,
-        "command": command,
-        "normalized_command": identity.command,
-        "display_command": identity.display,
-        "cwd": identity.cwd,
-        "check_family": identity.family,
-        "piped": identity.piped,
-        "status": status,
-        "exit_code": exit_code,
-        "source_event_id": event.event_id,
-        "source_event_sha256": event.content_sha256,
-        "source_sequence_number": event.sequence_number,
-        "occurred_at": event.occurred_at,
+        "command_key": identity.key, "command": command, "normalized_command": identity.command,
+        "display_command": identity.display, "cwd": identity.cwd, "check_family": identity.family,
+        "piped": identity.piped, "status": status, "exit_code": exit_code,
+        "source_event_id": event.event_id, "source_event_sha256": event.content_sha256,
+        "source_sequence_number": event.sequence_number, "occurred_at": event.occurred_at,
         "verification_check": identity.verification,
         **({"async_link_status": payload["async_link_status"]} if payload.get("async_link_status") else {}),
         **({"async_link": payload["async_link"]} if payload.get("async_link") else {}),
@@ -230,10 +231,11 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
     recent: deque[tuple[SessionEvent, dict[str, Any], dict[str, Any] | None]] = deque(maxlen=MAX_RECENT_EVENTS)
     command_runs: dict[str, list[dict[str, Any]]] = defaultdict(list)
     file_edits: list[tuple[int, list[str]]] = []
-    eligible = sensitive = injections = unattributed = 0
+    eligible = sensitive = injections = unattributed = nested_filtered = 0
     final_assistant_id: str | None = None
     final_assistant_text: str | None = None
     final_assistant_seq: int | None = None
+    latest_user_seq: int | None = None
     session_git: dict[str, Any] = {"branches": [], "commits": [], "prs": []}
 
     for event in ordered:
@@ -244,20 +246,17 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         req = authored_request(event)
         if req:
             timeline.request(event, req)
+            latest_user_seq = event.sequence_number
         elif event.event_type == "assistant_update" and event.role == "assistant":
             text = event.content or ""
             if redact_text(text) == text and prompt_injection_risk(text) < INJECTION_RISK_LIMIT:
                 timeline.assistant(event, text)
-                final_assistant_id = event.event_id
-                final_assistant_text = text
-                final_assistant_seq = event.sequence_number
-                for m in _PR_REF.finditer(text):
-                    pr = f"#{m.group(1) or m.group(2)}"
-                    if pr not in session_git["prs"]:
-                        session_git["prs"].append(pr)
+                final_assistant_id, final_assistant_text, final_assistant_seq = event.event_id, text, event.sequence_number
         record = _command_record(event, payload)
-        if record is not None:
-            _record_git_facts(session_git, record["command"], str(payload.get("async_result_output") or event.content or ""))
+        out_str = str(payload.get("async_result_output") or event.content or "")
+        is_nested_tool = event.event_type in {"tool_result", "command_result"} and _is_nested_handoff_blob(out_str)
+        if record is not None and not is_nested_tool:
+            _record_git_facts(session_git, record["command"], out_str)
         payload.pop("async_result_output", None)
         if record is not None:
             command_runs[record["command_key"]].append(record)
@@ -270,7 +269,10 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
             unattributed += 1
         if event.event_type not in {"command_call", "tool_call"}:
             eligible += 1
-            recent.append((event, payload, record))
+            if is_nested_tool:
+                nested_filtered += 1
+            else:
+                recent.append((event, payload, record))
 
     spans: list[dict[str, Any]] = []
     for event, payload, record in reversed(recent):
@@ -298,21 +300,12 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
                 digest = sha256_text(excerpt)
                 spans.append({
                     "id": f"ev:{event.event_id}:{field_idx}:{offset + start}:{digest[:12]}",
-                    "kind": kind,
-                    "score": score,
-                    "statement": excerpt,
-                    "source_event_id": event.event_id,
-                    "source_event_sha256": event.content_sha256,
-                    "excerpt_sha256": digest,
-                    "source_sequence_number": event.sequence_number,
-                    "source_role": event.role,
-                    "event_type": event.event_type,
-                    "occurred_at": event.occurred_at,
-                    "field": field,
-                    "field_index": field_idx,
-                    "start_char": offset + start,
-                    "end_char": offset + end,
-                    "command": command,
+                    "kind": kind, "score": score, "statement": excerpt,
+                    "source_event_id": event.event_id, "source_event_sha256": event.content_sha256,
+                    "excerpt_sha256": digest, "source_sequence_number": event.sequence_number,
+                    "source_role": event.role, "event_type": event.event_type,
+                    "occurred_at": event.occurred_at, "field": field, "field_index": field_idx,
+                    "start_char": offset + start, "end_char": offset + end, "command": command,
                     **({"is_final_assistant": True} if is_final else {}),
                     **({"command_key": record["command_key"], "command_status": record["status"]} if record else {}),
                     **({"async_link": record["async_link"]} if record and record.get("async_link") else {}),
@@ -371,6 +364,7 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         *([] if eligible <= MAX_RECENT_EVENTS else [f"Excerpt selection used newest {MAX_RECENT_EVENTS} events; timeline and check linking scanned all {len(ordered)} events."]),
         *([] if not sensitive else [f"{sensitive} source field(s) matching secret-redaction rules were omitted."]),
         *([] if not injections else [f"{injections} tool-output excerpt(s) containing prompt-injection signals were omitted."]),
+        *([] if not nested_filtered else [f"{nested_filtered} attached/nested prior handoff payload(s) excluded from current-session evidence."]),
         *([] if not unattributed else [f"{unattributed} command result(s) had no command identity."]),
     ]
 
@@ -385,11 +379,13 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         "async_ignored_completed": linker.ignored_completed_polls,
         "secrets_blocked": sensitive,
         "injections_blocked": injections,
+        "nested_handoffs_filtered": nested_filtered,
         "latest_checks": sorted(latest_checks, key=lambda r: (r["source_sequence_number"], r["source_event_id"])),
         "timeline": timeline.to_dict(),
         "spans": spans,
         "edited_files": edited_files,
         "session_git": session_git,
+        "latest_user_seq": latest_user_seq,
         "final_assistant": (
             {"event_id": final_assistant_id, "sequence_number": final_assistant_seq, "text": final_assistant_text}
             if final_assistant_id and final_assistant_text

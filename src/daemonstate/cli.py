@@ -128,19 +128,21 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             print(f"No local Claude Code, Codex, OpenCode, or Cursor session found for {root}.", file=sys.stderr)
             return 1
 
+    effective_root = root
+    if (args.all_repos or args.session_file) and transcript.cwd:
+        try:
+            effective_root = resolve_git_root(transcript.cwd)
+        except GitStoreError:
+            effective_root = root
     priors: list[dict[str, Any]] = []
     if not args.no_chain:
         try:
-            priors = load_recent_checkpoints(root, limit=5, exclude_session_id=transcript.session_id)
+            priors = load_recent_checkpoints(effective_root, limit=5, exclude_session_id=transcript.session_id)
         except GitStoreError:
             priors = []
-
     pack = compile_handoff(
-        transcript,
-        repo_path=root,
-        token_budget=args.budget,
-        include_repo_map=not args.no_repo_map,
-        prior_checkpoints=priors,
+        transcript, repo_path=effective_root, token_budget=args.budget,
+        include_repo_map=not args.no_repo_map, prior_checkpoints=priors,
     )
 
     saved_ref: dict[str, str] | None = None

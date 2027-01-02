@@ -72,9 +72,14 @@ def render_current_state(
     ]
     if git_bits:
         lines.append("- **Git & PR truth:** " + " · ".join(git_bits))
-    lines.append(
-        "- **Continuity check:** Start your first reply with a 2-line **Resumed** confirmation naming this session/branch, active checks & constraints, and your immediate next step."
+    last_u = analysis.get("latest_user_seq")
+    has_pending = any(
+        c["status"] in {"failed", "running"} or c.get("stale_after_edit") for c in active_checks
     )
+    if final_asst and last_u is not None and final_asst["sequence_number"] > last_u and not has_pending:
+        lines.append(
+            f"- **Turn status:** Last user request (#{last_u}) received a reply at #{final_asst['sequence_number']} with no active failing or stale checks recorded."
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -368,16 +373,12 @@ def compile_handoff(
         spans=selected,
         repo_map=repo_map_data,
         stats={
-            "scanned_events": analysis["scanned_events"],
-            "reviewed_events": analysis["reviewed_events"],
-            "selected_spans": len(selected),
-            "omitted_events": omitted_count,
-            "async_linked": analysis["async_linked"],
-            "async_unlinked": analysis["async_unlinked"],
-            "async_ambiguous": analysis["async_ambiguous"],
-            "async_ignored_completed": analysis["async_ignored_completed"],
-            "secrets_blocked": analysis["secrets_blocked"],
-            "injections_blocked": analysis["injections_blocked"],
+            "scanned_events": analysis["scanned_events"], "reviewed_events": analysis["reviewed_events"],
+            "selected_spans": len(selected), "omitted_events": omitted_count,
+            "async_linked": analysis["async_linked"], "async_unlinked": analysis["async_unlinked"],
+            "async_ambiguous": analysis["async_ambiguous"], "async_ignored_completed": analysis["async_ignored_completed"],
+            "secrets_blocked": analysis["secrets_blocked"], "injections_blocked": analysis["injections_blocked"],
+            "nested_handoffs_filtered": analysis.get("nested_handoffs_filtered", 0),
             "stale_checks": sum(1 for c in analysis["latest_checks"] if c.get("stale_after_edit")),
             "drift_warnings": len((repo_map_data or {}).get("drift_warnings") or []),
             "prior_sessions_chained": len([cp for cp in priors if cp and cp.get("session_id") != transcript.session_id]),

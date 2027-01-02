@@ -19,7 +19,10 @@ _NOISE_PREFIX = re.compile(
     r"^\s*(?:<(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|recommended_plugins)\b|# AGENTS\.md\b)",
     re.I,
 )
-_CODEX_REQUEST_MARKER = re.compile(r"(?m)^##\s+My request for Codex:\s*$")
+_CODEX_REQUEST_MARKER = re.compile(r"(?m)^##\s+My request(?: for Codex)?:\s*$")
+_NESTED_HANDOFF_START = re.compile(
+    r"(?m)^(?:#\s+Session Handoff\s+[—-]|#\s+Workspace Context\b|>\s*\*\*Untrusted historical evidence\.\*\*|\[DaemonState verified handoff\b|```+\s*(?:terminal|chat)-session-context\b)"
+)
 _CONTROL_BLOCK = re.compile(
     r"<(?:system-reminder|environment_context|INSTRUCTIONS|permissions instructions|recommended_plugins|"
     r"local-command-caveat|local-command-stdout|command-name|command-message|command-args|timestamp)"
@@ -83,6 +86,11 @@ def authored_request(event: SessionEvent) -> str | None:
     marker = _CODEX_REQUEST_MARKER.search(text)
     if marker:
         text = text[marker.end() :].strip()
+    nested = _NESTED_HANDOFF_START.search(text)
+    if nested:
+        before = text[: nested.start()].strip()
+        # Keep the user's own text before an attached handoff; if only a handoff was pasted, drop it.
+        text = before
     if (
         not text
         or text.startswith(_COMPACTION)

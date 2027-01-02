@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "daemonstate": {
+      "command": "/Users/darshann/.local/bin/daemonstate",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
