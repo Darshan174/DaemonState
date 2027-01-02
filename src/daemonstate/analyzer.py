@@ -266,7 +266,7 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         if record is not None:
             command_runs[record["command_key"]].append(record)
             timeline.check(event, record)
-            if not record["verification_check"] and not is_nested_tool:
+            if not record["verification_check"]:
                 for sub in extract_chained_checks(
                     event.event_id, event.content_sha256, event.sequence_number,
                     event.occurred_at, record["command"], record["cwd"], out_str,
