@@ -142,7 +142,7 @@ daemonstate resume [--repo PATH] [--json]
 ```
 
 - State is stored in `.git/daemonstate-paused` so `git status` stays completely clean.
-- When paused, `pre-compact` and `stop` hooks become clean no-ops without removing or editing your hook configuration.
+- When paused, `pre-compact`, `stop`, and `prompt-recall` hooks become clean no-ops without removing or editing your hook configuration.
 - `daemonstate doctor` displays `Auto-capture: paused` while paused.
 
 ---
@@ -185,8 +185,8 @@ daemonstate mcp
 
 ## `daemonstate hook` *(Internal)*
 
-Lifecycle hook entrypoint invoked automatically by harness hooks (`PreCompact`, `Stop`, `SessionStart`). Always fails open so a hook error never blocks your coding agent.
+Lifecycle hook entrypoint invoked automatically by harness hooks (`PreCompact`, `Stop`, `SessionStart`, and `PreInvocation` / `UserPromptSubmit` / `beforeSubmitPrompt` via `prompt-recall`). Always fails open so a hook error never blocks your coding agent.
 
 ```bash
-daemonstate hook {pre-compact,stop,session-start} [--repo PATH] [--format {claude,antigravity,plain}]
+daemonstate hook {pre-compact,stop,session-start,prompt-recall} [--repo PATH] [--format {claude,antigravity,plain}]
 ```

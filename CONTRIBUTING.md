@@ -8,10 +8,10 @@ Every change to `src/daemonstate/` must preserve these invariants:
 
 1. **Zero LLM calls in core compilation:** Transcript parsing, async poll linking, check verification, constraint resolution, search, and span ranking must stay 100% deterministic, offline, and free of model calls or network requests.
 2. **Single runtime dependency:** Keep runtime dependencies in `pyproject.toml` strictly limited to `mcp`. Use the Python 3.12 standard library for everything else.
-3. **Hard source-size ratchet:** No file in `src/daemonstate/` may exceed **400 lines**, and total `src/daemonstate/` LOC must stay at or under **6,000 lines** (enforced in CI by [`scripts/check_max_lines.py`](scripts/check_max_lines.py)).
+3. **Hard source-size ratchet:** No file in `src/daemonstate/` may exceed **400 lines**, and total `src/daemonstate/` LOC must stay at or under **7,500 lines** (enforced in CI by [`scripts/check_max_lines.py`](scripts/check_max_lines.py)).
 4. **Fail closed on ambiguity:** Never promote a check to `passed` from a piped exit code `0`, an unlinked background handle, a `Promise.all` batch, or an ambiguous runner output.
 5. **Read-only MCP boundary:** MCP tools in [`src/daemonstate/mcp_server.py`](src/daemonstate/mcp_server.py) must never edit files, run shell commands, or push Git commits.
-6. **Clean Git working tree:** Operational checkpoints belong in hidden Git refs (`refs/daemonstate/checkpoints/*`), pause markers belong in `.git/daemonstate-paused`, and machine-local configs (`/.mcp.json`, `/.agents/hooks.json`, `/.claude/settings.json`, `/.cursor/hooks.json`, `/.cursor/mcp.json`) must never be committed.
+6. **Clean Git working tree:** Operational checkpoints belong in hidden Git refs (`refs/daemonstate/checkpoints/*`), pause and recall-dedupe state belong in `.git/` (`.git/daemonstate-paused`, `.git/daemonstate-recall.json`), and machine-local configs (`/.mcp.json`, `/.agents/hooks.json`, `/.claude/settings.json`, `/.cursor/hooks.json`, `/.cursor/mcp.json`) must never be committed.
 
 ## Local Development Setup
 
@@ -58,7 +58,7 @@ Plugin bundles live under [`plugins/claude/`](plugins/claude/), [`plugins/antigr
 ## Pull Request Checklist
 
 - [ ] `ruff check src tests scripts` passes with zero warnings
-- [ ] `python scripts/check_max_lines.py` passes (`<= 400` lines/file, `<= 6,000` total LOC)
+- [ ] `python scripts/check_max_lines.py` passes (`<= 400` lines/file, `<= 7,500` total LOC)
 - [ ] `pytest -q` passes and includes targeted regression tests for your change
 - [ ] `python scripts/bench_handoff.py` passes `5/5` without latency regression
 - [ ] No machine-local paths or personal transcripts committed

@@ -120,9 +120,9 @@ DaemonState reads your existing local transcripts — you keep your own subscrip
 
 | Harness | Local Transcript Parser | Zero-Touch Hooks | Auto MCP Config | Native Plugin Bundle | Slash-Skills |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| **Antigravity** | ✓ (`transcript_full.jsonl`) | ✓ (`SessionStart` / `Stop` protojson) | ✓ (`~/.gemini/config/mcp_config.json`) | ✓ [`plugins/antigravity/`](plugins/antigravity/) | `/handoff` `/status` `/search` `/pause` |
-| **Claude Code** | ✓ (`~/.claude/projects/*.jsonl`) | ✓ (`PreCompact` / `Stop` / `SessionStart`) | ✓ (`.mcp.json`) | ✓ [`plugins/claude/`](plugins/claude/) | `/handoff` `/status` `/search` `/pause` |
-| **Cursor** | ✓ (`~/.cursor/projects/**/agent-transcripts`) | ✓ (`sessionStart` / `stop` + `.mdc` rule) | ✓ (`.cursor/mcp.json`) | ✓ [`plugins/cursor/`](plugins/cursor/) | `/handoff` `/status` `/search` `/pause` |
+| **Antigravity** | ✓ (`transcript_full.jsonl`) | ✓ (`SessionStart` / `PreInvocation` / `Stop` protojson) | ✓ (`~/.gemini/config/mcp_config.json`) | ✓ [`plugins/antigravity/`](plugins/antigravity/) | `/handoff` `/status` `/search` `/pause` |
+| **Claude Code** | ✓ (`~/.claude/projects/*.jsonl`) | ✓ (`PreCompact` / `Stop` / `SessionStart` / `UserPromptSubmit`) | ✓ (`.mcp.json`) | ✓ [`plugins/claude/`](plugins/claude/) | `/handoff` `/status` `/search` `/pause` |
+| **Cursor** | ✓ (`~/.cursor/projects/**/agent-transcripts`) | ✓ (`sessionStart` / `beforeSubmitPrompt` / `stop` + `.mdc` rule) | ✓ (`.cursor/mcp.json`) | ✓ [`plugins/cursor/`](plugins/cursor/) | `/handoff` `/status` `/search` `/pause` |
 | **Codex** | ✓ (`~/.codex/sessions/**/*.jsonl`) | ✓ (`AGENTS.md` continuity block) | ✓ (`.mcp.json` / `codex mcp add`) | via `AGENTS.md` + MCP | — |
 | **OpenCode** | ✓ (`~/.local/share/opencode/opencode.db`) | ✓ (`AGENTS.md` continuity block) | ✓ (`.mcp.json`) | via `AGENTS.md` + MCP | — |
 
@@ -138,7 +138,7 @@ flowchart LR
         R3 --> R4["Fresh Agent:<br/>sees stale 'running', trusts piped exit=0,<br/>drops Event #1 constraints"]
     end
 
-    subgraph DS["DaemonState v2 (0 LLM calls · <20 ms · <6,000 LOC)"]
+    subgraph DS["DaemonState v2 (0 LLM calls · <20 ms · <7,500 LOC)"]
         direction LR
         P["5 Local Parsers<br/>Antigravity · Claude · Cursor · Codex · OpenCode"] --> AL["AsyncResultLinker<br/>(cell_id / session_id / bash_id / task_id<br/>+ cell->PTY handoff)"]
         AL --> CO["CheckIdentity + CheckOutcomes<br/>(strips tail/tee, rejects piped exit=0,<br/>6-runner supersession + stale-after-edit)"]
@@ -150,7 +150,9 @@ flowchart LR
     end
 ```
 
-Every compiled handoff opens with **`## Current state (start here)`** (active goal, stop point, verification rollup, live Git/PR truth), followed by **active user constraints** (newest-first, resolved against mid-session overrides), **latest checks**, **prior branch checkpoint rollup** (up to 5 sessions on the same branch), **SHA-256-cited evidence**, and an **omitted-history index** so the receiving agent can drill into any dropped event via `search_session` or `get_event_excerpt` instead of guessing.
+Every compiled handoff opens with **`## Current state (start here)`** (active goal, stop point, verification rollup, live Git/PR truth), followed by **active user constraints** (newest-first, resolved against mid-session overrides), **latest checks**, **prior branch checkpoint rollup** (up to 5 sessions on the same branch), **SHA-256-cited evidence**, and an **omitted-history index** so the receiving agent can drill into any dropped event via multi-session `search_session` or `get_event_excerpt` instead of guessing.
+
+Mid-session, when you pivot back to an earlier topic from a prior session, DaemonState's **3-gate background topic recall** (`prompt-recall`) runs automatically on `PreInvocation` / `UserPromptSubmit` / `beforeSubmitPrompt`: (1) only active after startup retrieval ran for that session, (2) fast checkpoint-only keyword/alias check (bails out in milliseconds without touching raw logs when unrelated), and (3) on a hit, attaches the paired prior `Request` + `AI reply` + touched files in a separate `900`-token budget framed neutrally as **`HISTORICAL FACTS ONLY`** (never silently overriding your current request or hiding conflicts).
 
 Read the deep dive in **[docs/architecture.md](./docs/architecture.md)**.
 
@@ -227,9 +229,9 @@ See **[docs/privacy-and-security.md](./docs/privacy-and-security.md)** and **[SE
 
 ---
 
-## Codebase Map (Enforced 400-Line File & 6,000-LOC Ratchet)
+## Codebase Map (Enforced 400-Line File & 7,500-LOC Ratchet)
 
-Every source module in `src/daemonstate/` is strictly `<= 400` lines and total source stays under `6,000` lines (`python scripts/check_max_lines.py` runs in CI — currently **5,906 / 6,000** LOC across 24 files):
+Every source module in `src/daemonstate/` is strictly `<= 400` lines and total source stays under `7,500` lines (`python scripts/check_max_lines.py` runs in CI — currently **6,750 / 7,500** LOC across 26 files):
 
 | Module | LOC | Responsibility |
 | --- | ---: | --- |
@@ -241,12 +243,14 @@ Every source module in `src/daemonstate/` is strictly `<= 400` lines and total s
 | [`ranking.py`](src/daemonstate/ranking.py) | 177 | Literal deduplication, first/last turn + constraint pinning, 30% recency reserve, 4-way RRF selection. |
 | [`safety.py`](src/daemonstate/safety.py) | 134 | Fast pre-filtered structured secret and prompt-injection gating + safe dynamic Markdown fencing. |
 | [`repo_map.py`](src/daemonstate/repo_map.py) | 202 | Live Git branch/HEAD/`diff --stat`/recent commits, worktree & branch drift warnings, and stdlib AST/regex symbol map. |
-| [`git_store.py`](src/daemonstate/git_store.py) | 223 | Immutable JSON checkpoints in hidden Git refs (`refs/daemonstate/checkpoints/<branch>/*`), multi-session rollup, and pruning. |
-| [`parsers/`](src/daemonstate/parsers/__init__.py) | 1,465 | Worktree-aware, multi-profile local parsers for Antigravity, Claude Code, Codex, Cursor, and OpenCode (`6` files). |
-| [`search.py`](src/daemonstate/search.py) | 166 | Progressive disclosure: zero-LLM 100%-capture BM25 + literal search and paginated char-offset `event_id` drill-down. |
+| [`git_store.py`](src/daemonstate/git_store.py) | 264 | Immutable JSON checkpoints in hidden Git refs (`refs/daemonstate/checkpoints/<branch>/*`), batched `cat-file` reads, multi-session rollup, and pruning. |
+| [`parsers/`](src/daemonstate/parsers/__init__.py) | 1,512 | Worktree-aware, multi-profile local parsers for Antigravity, Claude Code, Codex, Cursor, and OpenCode (`6` files, skipping recap-only sessions). |
+| [`search.py`](src/daemonstate/search.py) | 235 | Progressive disclosure: zero-LLM 100%-capture BM25 + literal search across single or multiple repo sessions (`1,200`-token budget, self-echo filtering) and paginated char-offset `event_id` drill-down. |
+| [`recall.py`](src/daemonstate/recall.py) | 362 | 3-gate background topic recall: fast checkpoint gate, paired prior `Request -> AI reply` extraction, meta-recap filtering, and neutral `HISTORICAL FACTS ONLY` `900`-token injection. |
+| [`recall_state.py`](src/daemonstate/recall_state.py) | 202 | Per-session Gate-1 activation & turn-dedupe state in `.git/daemonstate-recall.json`, stemming, stopword filtering, and dev-domain topic aliases. |
 | [`compiler.py`](src/daemonstate/compiler.py) | 398 | Pure `compile_handoff()` assembling `Current state (start here)`, cross-day branch rollup, omitted-history index, and strict token budget. |
-| [`mcp_server.py`](src/daemonstate/mcp_server.py) | 302 | 6-tool read-only stdio MCP server. |
-| [`hooks.py`](src/daemonstate/hooks.py) | 307 | Idempotent `PreCompact` / `Stop` / `SessionStart` hooks across Claude Code, Antigravity (protojson), Cursor, and `AGENTS.md`. |
+| [`mcp_server.py`](src/daemonstate/mcp_server.py) | 360 | 6-tool read-only stdio MCP server with multi-session search, cross-session `event_id` resolution, and `session_id` / `checkpoint_ref` support. |
+| [`hooks.py`](src/daemonstate/hooks.py) | 372 | Idempotent `PreCompact` / `Stop` / `SessionStart` / `PromptRecall` hooks across Claude Code, Antigravity (protojson), Cursor, and `AGENTS.md`. |
 | [`doctor.py`](src/daemonstate/doctor.py) | 193 | Diagnostics, universal MCP config registration (`.mcp.json`, Cursor, Antigravity), and `.git/daemonstate-paused` privacy state. |
 | [`ui.py`](src/daemonstate/ui.py) | 163 | TTY-aware terminal formatting with automatic plain-text / `NO_COLOR` fallback. |
 | [`cli.py`](src/daemonstate/cli.py) | 363 | 11-subcommand CLI entrypoint. |

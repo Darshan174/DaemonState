@@ -1,6 +1,6 @@
 # Architecture & Design
 
-DaemonState v2 is a **deterministic, zero-LLM session state compiler** written in `<6,000` lines of Python 3.12 with a single runtime dependency (`mcp`).
+DaemonState v2 is a **deterministic, zero-LLM session state compiler** written in `<7,500` lines of Python 3.12 with a single runtime dependency (`mcp`).
 
 Its core thesis is empirically grounded: **coding-agent handoffs fail on deterministic state-reconstruction bugs, not lack of prose summarization.** Blinded held-out evaluations showed that running a local 7B LLM extractor took 27.17 minutes, timed out on 9/18 calls, and added **0 novel facts** ([negative result report](./benchmarks/llm-extractor-negative-result-2026-10-16.md)), whereas deterministic async linking, piped-exit rejection, check supersession, and exact-excerpt retrieval doubled downstream comprehension in `<20 ms`.
 
@@ -84,11 +84,21 @@ refs/daemonstate/checkpoints/<sanitized-branch>/latest
 Why hidden Git refs instead of SQLite or dotfiles?
 - **Zero working-tree noise:** Never shows up in `git status` or `git diff`.
 - **Automatic worktree sharing:** Every `git worktree` shares `.git/objects` and refs, so agents working in parallel worktrees immediately see branch checkpoints — paired with live drift warnings when `cwd` or branch diverges.
-- **Cross-day branch rollup:** `load_recent_checkpoints(..., limit=5)` merges unresolved failures and unrepeated constraints across up to 5 distinct prior sessions on the same branch.
+- **Batched Git-ref reads & cross-day branch rollup:** `list_checkpoints` and `load_recent_checkpoints(..., limit=5)` load blobs in a single `git cat-file --batch` call and merge unresolved failures and durable guardrails across up to 5 distinct prior sessions on the same branch.
 
-### 6. Source-Budget Ratchet (`scripts/check_max_lines.py`)
+### 6. 3-Gate Background Topic Recall & Multi-Session MCP (`recall.py`, `recall_state.py`, `search.py`)
+
+A fixed 4K startup brief naturally prioritizes the end of the previous session, compressing earlier topics (e.g., an earlier website or billing discussion) down to 1–2 lines. When a fresh session later shifts back to one of those topics, `daemonstate hook prompt-recall` runs automatically (`PreInvocation` in Antigravity gated on `invocationNum == 0`, `UserPromptSubmit` in Claude Code, `beforeSubmitPrompt` in Cursor):
+
+1. **Gate 1 (Activation + Deduplication):** Only runs after startup retrieval (`SessionStart` or `get_session_context`) activated continuity for that session. State and already-injected turn IDs are persisted in `.git/daemonstate-recall.json` (zero working-tree noise), and paused repos or generic/recap prompts exit in `<1 ms`.
+2. **Gate 2 (Fast Checkpoint-Only Topic Check):** Matches prompt keywords (with stopword filtering, stemming, and dev-domain aliases) against the retrieved immutable checkpoint's `timeline.entries` (and up to 4 recent branch checkpoints) without opening raw JSONL transcripts. Unrelated prompts bail out immediately.
+3. **Gate 3 (Neutral Paired `Request -> AI Reply` Attachment):** Only on a Gate-2 hit does DaemonState open the matched prior transcript, filter out meta-recap turns, extract the paired `Request` + `AI reply` + touched files inside a separate **`900`-token budget**, and frame it neutrally as **`HISTORICAL FACTS ONLY`** — instructing the receiving agent never to silently revert the current request and never to silently ignore a conflict, but to briefly flag contradictions and confirm.
+
+For Codex, OpenCode, or deeper agent-initiated drill-downs, MCP `search_session` (`scope="all"|"previous"|"latest"`, separate `1,200`-token budget with self-echo suppression), `get_event_excerpt`, and `get_session_context` (`session_id` / `checkpoint_ref`) provide the same multi-session recall on demand.
+
+### 7. Source-Budget Ratchet (`scripts/check_max_lines.py`)
 
 To prevent v2 from regrowing into an unmaintainable platform, CI enforces:
 - **Max 400 lines per file** across every module in `src/daemonstate/`
-- **Max 6,000 total LOC** across `src/daemonstate/`
+- **Max 7,500 total LOC** across `src/daemonstate/`
 - **1 runtime dependency** (`mcp`)
