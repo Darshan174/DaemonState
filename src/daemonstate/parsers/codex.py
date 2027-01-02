@@ -285,8 +285,11 @@ def parse_codex_file(path: Path) -> SessionTranscript | None:
 
 def discover_codex_files(home: str | Path | None = None, *, limit: int = 200) -> list[Path]:
     root = codex_sessions_dir(home)
-    if not root.exists():
+    try:
+        if not root.exists():
+            return []
+        files = [p for p in root.rglob("*.jsonl") if p.is_file()]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return files[:limit]
+    except OSError:
         return []
-    files = [p for p in root.rglob("*.jsonl") if p.is_file()]
-    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
-    return files[:limit]

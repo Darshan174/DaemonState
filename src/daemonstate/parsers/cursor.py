@@ -187,11 +187,11 @@ def parse_cursor_file(path: Path, *, cwd_hint: str | None = None) -> SessionTran
 
 def discover_cursor_files(home: str | Path | None = None, *, limit: int = 200) -> list[Path]:
     root = cursor_projects_dir(home)
-    if not root.exists():
+    try:
+        if not root.exists():
+            return []
+        files = [p for p in root.rglob("*.jsonl") if p.is_file() and "agent-transcripts" in p.parts]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return files[:limit]
+    except OSError:
         return []
-    files = [
-        p for p in root.rglob("*.jsonl")
-        if p.is_file() and "agent-transcripts" in p.parts
-    ]
-    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
-    return files[:limit]

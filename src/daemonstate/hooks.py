@@ -248,6 +248,9 @@ def _compact_injection(pack_dict: dict[str, Any]) -> str:
     goal = (pack_dict.get("timeline") or {}).get("active_goal")
     if goal and goal.get("text"):
         lines.append(f"Active goal (#{goal.get('sequence_number')}): {' '.join(str(goal['text']).split())[:220]}")
+    for md_line in str(pack_dict.get("markdown") or "").splitlines():
+        if md_line.startswith(("- **Where last session stopped", "- **Git & PR truth:")):
+            lines.append(md_line[2:])
     active_checks = [
         c for c in (pack_dict.get("latest_checks") or [])
         if c.get("pinned") and c.get("capture_state") != "superseded"

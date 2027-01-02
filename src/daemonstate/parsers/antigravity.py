@@ -230,17 +230,17 @@ def parse_antigravity_file(
 
 def discover_antigravity_files(home: str | Path | None = None, *, limit: int = 100) -> list[Path]:
     root = antigravity_brain_dir(home)
-    if not root.exists():
-        return []
     files: list[Path] = []
     try:
+        if not root.exists():
+            return []
         for entry in root.iterdir():
             if not entry.is_dir():
                 continue
             cand = entry / ".system_generated" / "logs" / "transcript_full.jsonl"
             if cand.is_file():
                 files.append(cand)
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return []
-    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
     return files[:limit]

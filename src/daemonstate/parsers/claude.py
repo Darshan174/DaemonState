@@ -23,6 +23,20 @@ _BACKGROUND_HINT = re.compile(
 _EDIT_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit"})
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def claude_project_dirs(home: str | Path | None = None) -> list[Path]:
     """Return all Claude Code project directories (CLAUDE_CONFIG_DIR, ~/.claude, ~/.claude-*)."""
     if home is not None:
@@ -38,9 +52,9 @@ def claude_project_dirs(home: str | Path | None = None) -> list[Path]:
     candidates.append(user_home / ".claude" / "projects")
     try:
         for entry in sorted(user_home.glob(".claude-*")):
-            if entry.is_dir():
+            if _safe_is_dir(entry):
                 proj = entry / "projects"
-                if proj.is_dir():
+                if _safe_is_dir(proj):
                     candidates.append(proj)
     except OSError:
         pass
@@ -52,7 +66,7 @@ def claude_project_dirs(home: str | Path | None = None) -> list[Path]:
             key = cand.resolve()
         except OSError:
             key = cand
-        if key not in seen and cand.exists():
+        if key not in seen and _safe_exists(cand):
             seen.add(key)
             unique.append(cand)
     return unique
@@ -280,17 +294,28 @@ def discover_claude_files(home: str | Path | None = None, *, limit: int = 200) -
     files: list[Path] = []
     seen: set[Path] = set()
     for root in claude_project_dirs(home):
-        if not root.exists():
+        if not _safe_exists(root):
             continue
-        for p in root.rglob("*.jsonl"):
-            if not p.is_file() or "subagents" in p.parts or p.stem.startswith("agent-"):
-                continue
+        try:
+            candidates = list(root.rglob("*.jsonl"))
+        except OSError:
+            continue
+        for p in candidates:
             try:
+                if not p.is_file() or "subagents" in p.parts or p.stem.startswith("agent-"):
+                    continue
                 key = p.resolve()
             except OSError:
-                key = p
+                continue
             if key not in seen:
                 seen.add(key)
                 files.append(p)
-    files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+    files.sort(key=lambda p: _safe_mtime(p), reverse=True)
     return files[:limit]
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0

@@ -49,7 +49,10 @@ def discover_opencode_sessions(
     limit: int = 30,
 ) -> list[SessionTranscript]:
     db_path = opencode_db_path(home)
-    if not db_path.is_file():
+    try:
+        if not db_path.is_file():
+            return []
+    except OSError:
         return []
     conn: sqlite3.Connection | None = None
     try:
