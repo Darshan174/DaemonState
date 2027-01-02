@@ -1,46 +1,71 @@
 # Changelog
 
+All notable changes to DaemonState are documented in this file.
+
 ## 2.0.0 - 2027-01-02
 
 ### Added
 
+- **Native Antigravity support (`src/daemonstate/parsers/antigravity.py`, `src/daemonstate/hooks.py`):**
+  parses local Antigravity `transcript_full.jsonl` sessions, emits strict
+  camelCase protojson for `SessionStart` (`injectSteps`) and `Stop` (`{}`)
+  hooks, installs always-on continuity rules, and registers the stdio MCP
+  server in `~/.gemini/config/mcp_config.json`.
+- **Self-contained plugins for Claude Code, Antigravity, and Cursor (`plugins/`):**
+  shipped spec-valid plugin bundles (`plugins/claude/`, `plugins/antigravity/`,
+  `plugins/cursor/`) plus `.claude-plugin/marketplace.json`,
+  `.cursor-plugin/marketplace.json`, and four slash-skills (`handoff`,
+  `status`, `search`, `pause`).
+- **Top-of-brief `Current state (start here)` & override resolution (`src/daemonstate/compiler.py`, `src/daemonstate/timeline.py`):**
+  surfaces active goal, stop point, verification rollup, and live Git/PR truth
+  at the top of every handoff; resolves mid-session goal/constraint pivots and
+  plan gates; strips harness slash-command noise, pasted AI replies, and nested
+  handoff contamination.
+- **Privacy controls, checkpoint pruning & polished terminal UX (`src/daemonstate/ui.py`, `src/daemonstate/doctor.py`, `src/daemonstate/git_store.py`):**
+  added `daemonstate pause` / `resume` (via `.git/daemonstate-paused` so
+  `git status` stays clean), `daemonstate checkpoints --prune --keep N` and
+  `--delete-session <id>`, universal MCP wiring (`.mcp.json`,
+  `.cursor/mcp.json`, Antigravity `mcp_config.json`), and TTY-aware output with
+  plain-text / `NO_COLOR` fallback.
 - **Progressive disclosure over MCP & CLI (`src/daemonstate/search.py`):**
   added `search_session` (100%-capture BM25 + literal search) and
   `get_event_excerpt` (paginated character-offset drill-down) plus an
   omitted-history event index in every handoff brief.
-- **Zero-touch lifecycle hooks & diagnostics (`src/daemonstate/hooks.py`):**
-  added idempotent `daemonstate install-hooks` (`PreCompact` auto-checkpoint +
-  `SessionStart` verified context injection), `daemonstate doctor`, and native
-  `.claude-plugin/` + `skills/handoff/SKILL.md` manifests.
-- **6-runner monotonic supersession (`src/daemonstate/check_identity.py`):**
+- **Zero-touch lifecycle hooks & diagnostics (`src/daemonstate/hooks.py`, `src/daemonstate/doctor.py`):**
+  added idempotent `daemonstate install-hooks --target all|claude|antigravity|cursor|agents`
+  and `daemonstate doctor` (checking Git state, harnesses, sessions, live
+  compile latency, pause state, checkpoints, MCP configs, and continuity hooks).
+- **6-runner monotonic supersession & `&&`-chained checks (`src/daemonstate/check_identity.py`, `src/daemonstate/check_outcomes.py`):**
   extended conservative `covers_check` supersession from `pytest` to `vitest`,
-  `jest`, `ruff`, `cargo`, and `go`.
-- **Check staleness, Git drift, and branch chaining:** detects files edited
-  after a passing check (`passed (stale: files edited later)`), surfaces
-  worktree/branch drift warnings + `git diff --stat` + recent commits, and
-  carries unresolved failures & unrepeated constraints forward from prior
+  `jest`, `ruff`, `cargo`, and `go`, plus `&&`-chained check extraction and
+  Vitest `[queued]` progress-line handling.
+- **Check staleness, Git drift, and multi-session branch chaining (`src/daemonstate/analyzer.py`, `src/daemonstate/repo_map.py`, `src/daemonstate/git_store.py`):**
+  detects files edited after a passing check (`passed (stale: files edited later)`),
+  surfaces worktree/branch drift warnings + `git diff --stat` + recent commits,
+  and carries unresolved failures & unrepeated constraints across up to 5 prior
   checkpoints on the same Git branch.
 - **Cursor local transcript parser (`src/daemonstate/parsers/cursor.py`):**
-  discovers and parses Cursor JSONL agent transcripts alongside Claude Code
-  (with `TaskOutput` async linking), Codex (with `local_shell_call`,
-  `apply_patch` edit extraction, and non-shell JS REPL handling), and OpenCode
-  (paired tool call/result events).
+  discovers and parses Cursor JSONL agent transcripts alongside Antigravity,
+  Claude Code (with `TaskOutput` async linking), Codex (with
+  `local_shell_call`, `apply_patch` edit extraction, and non-shell JS REPL
+  handling), and OpenCode (paired tool call/result events), with sandbox-safe
+  `OSError` guards across all 5 parsers.
 
 ### Changed
 
 - **Replaced the legacy v1 server/database monolith on `main` with DaemonState v2**
-  (`src/daemonstate/`, `<4,900` LOC, single runtime dependency `mcp`, enforced
-  `<= 400`-line file & `5,000`-LOC source budget ratchet via
+  (`src/daemonstate/`, single runtime dependency `mcp`, enforced `<= 400`-line
+  per-file and `<= 6,000`-LOC total source-budget ratchet via
   `scripts/check_max_lines.py`).
 - Optimized real-session safety & regex hot paths and consolidated Git status
-  calls (`~3×` faster on large real Codex transcripts; `12–19 ms` on synthetic
-  400–600 event benchmarks).
+  calls (`~3×` faster on large real Codex transcripts; `11–20 ms` on synthetic
+  400–600 event benchmarks, `~160 ms` on 5,203 events).
 - Replaced SQLite/PostgreSQL/Alembic checkpoint storage with immutable hidden
   Git-ref checkpoints (`refs/daemonstate/checkpoints/<branch>/*`) that travel
   cleanly across Git worktrees without dirtying `git status`.
 - Added live Git status + stdlib AST/regex repo symbol mapping
   (`src/daemonstate/repo_map.py`) and universal worktree + multi-profile local
-  session discovery for Claude Code, Codex, and OpenCode.
+  session discovery across all 5 supported harnesses.
 - Preserved `frontend/` (powering `www.daemonstate.com` via Cloudflare Workers)
   and `docs/benchmarks/` on `main`.
 - Archived the full v1 FastAPI/PostgreSQL/desktop platform unmodified on the
@@ -74,30 +99,10 @@
   (`scripts/bench_handoff.py`) and published blinded held-out evaluation
   reports plus the local LLM extractor negative-result report under
   `docs/benchmarks/`.
-- Added the workstation product loop: Continue for the newest eligible local
-  session, Library for project-scoped Codex/Claude Code/OpenCode history and
-  recovery checkpoints, and Execute for objective-independent Workspace
-  Context plus up to three explicitly selected historical Session Contexts.
-- Added immutable work checkpoints, compact hash-bound Session Context,
-  repository reconciliation, attachment/preservation gates, and distinct
-  browser-staging versus observed provider-execution contracts.
-- Added the deterministic `workspace_foundation.v2` compiler and renderer for
-  objective-independent Workspace Context, with repository/evidence binding,
-  copy-safety and coverage reports, semantic/artifact hashes, and immediate
-  recompilation before copy.
-- Added repository indexing/watch support for bounded files, symbols, routes,
-  manifests, Git state, deterministic structural edges, and exact test links.
-- Added `daemonstate prepare`, `continue`, `repo`, `harness`, `eval`, `worker`,
-  `db`, `credentials`, `init`, and `mcp` command families, including audited
-  local Codex, Claude Code, and OpenCode execution adapters.
-- Added source revision, claim/evidence, memory, checkpoint, continuation,
-  context, graph, connector, prompt-snippet, and desktop-control API families
-  with workspace/source authorization.
-- Added the optional macOS floating control for verified Workspace/Session
-  Context copy and focus-preserving paste without automatic submission.
-- Added a hardened single-host, authenticated API-only deployment profile with
-  Caddy, PostgreSQL/pgvector, Redis, worker health, metrics, explicit migrations,
-  file-backed secrets, and backup/restore tooling.
+- Added the workstation product loop, immutable work checkpoints,
+  `workspace_foundation.v2` compiler/renderer, repository indexing, audited
+  local harness adapters, optional macOS floating control, and self-hosted
+  Docker deployment profile (now archived on `archive/v1-platform`).
 
 ### Changed
 
@@ -105,21 +110,3 @@
   evaluations showed zero novel facts and 9/18 timeouts at 27.17 min runtime;
   replaced it with deterministic exact-excerpt retrieval (36–195 ms).
 - Licensed the repository under the MIT License (`LICENSE`).
-- Added a supported, loopback-only personal Docker self-hosting flow with
-  generated local secrets, an explicit database migration gate, readiness
-  checks, PostgreSQL/pgvector, and the sync worker.
-- The bare-metal start command now supervises both the API and sync worker.
-
-### Current alpha boundaries
-
-- Local session discovery reads Codex, Claude Code, and OpenCode histories;
-  Cursor is supported as an MCP client rather than a local session source.
-- Monotonic scope supersession (`covers_check`) currently covers `pytest`.
-- Evidence, Sources, and Integrations have implemented backend contracts but
-  their top-level browser routes remain intentionally under construction.
-- Browser desktop handoff and the floating control are macOS-specific; Docker
-  cannot discover host-only session history or open local coding apps.
-- The hardened deployment is single-tenant, single-host, and API-only.
-- The `workspace_foundation.v2` schema defines first-class production-flow,
-  verification-run, change-intent, and durable-fact collections; the default
-  compiler does not yet populate or render those four collections.

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "daemonstate"
 version = "2.0.0"
-description = "Zero-LLM deterministic session state compiler and MCP server for AI coding agent handoffs"
+description = "Zero-LLM deterministic session state compiler, continuity hooks, plugins, and read-only MCP server for AI coding agents"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -14,10 +14,14 @@ authors = [
 ]
 keywords = [
   "ai-agents",
+  "antigravity",
   "claude-code",
+  "claude-plugin",
   "codex",
+  "cursor",
   "opencode",
   "context-engineering",
+  "session-handoff",
   "mcp",
   "git-native",
 ]
@@ -44,8 +48,11 @@ dev = [
 daemonstate = "daemonstate.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Darshan174/DaemonState"
+Homepage = "https://www.daemonstate.com"
 Repository = "https://github.com/Darshan174/DaemonState"
+Documentation = "https://github.com/Darshan174/DaemonState/blob/main/docs/README.md"
+Changelog = "https://github.com/Darshan174/DaemonState/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Darshan174/DaemonState/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/daemonstate"]

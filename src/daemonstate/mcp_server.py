@@ -47,7 +47,7 @@ async def list_tools() -> list[Tool]:
             name="get_session_context",
             description=(
                 "Deterministically compile a verified handoff brief (0 LLM calls) for the latest "
-                "local Claude Code, Codex, OpenCode, or Cursor session in a Git repo, or load "
+                "local Antigravity, Claude Code, Codex, OpenCode, or Cursor session in a Git repo, or load "
                 "the latest hidden Git-ref checkpoint. Links delayed async polls, rejects piped "
                 "exit-0 masks, clears superseded failures across pytest/vitest/jest/ruff/cargo/go, "
                 "flags stale checks and worktree drift, pins Event #1 constraints, and lists "
