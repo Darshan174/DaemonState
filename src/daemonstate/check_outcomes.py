@@ -88,7 +88,10 @@ def parse_verification_summary(output: str, family: str | None) -> str | None:
                 found_pass = True
         elif family in {"jest", "vitest", "npm", "pnpm", "yarn", "node", "javascript"}:
             summary = bool(_JS_SUMMARY.match(line))
-            if re.match(r"^(?:FAIL|❯)\s+\S+\.(?:[cm]?[jt]sx?)\b", line):
+            if re.match(r"^FAIL\s+\S+\.(?:[cm]?[jt]sx?)\b", line) or (
+                re.match(r"^❯\s+\S+\.(?:[cm]?[jt]sx?)\b", line)
+                and not re.search(r"(?:\[queued\]|\b\d+/\d+\s*$)", line)
+            ):
                 return "failed"
             if re.match(r"^No tests found\b", line):
                 found_empty = True
@@ -160,3 +163,39 @@ def verification_outcome(
     if exit_code == 0 or payload.get("passed") is True:
         return "passed", exit_code
     return "unknown", exit_code
+
+
+def extract_chained_checks(
+    event_id: str,
+    content_sha256: str,
+    sequence_number: int,
+    occurred_at: str | None,
+    command: str,
+    cwd: str,
+    output: str,
+) -> list[dict[str, Any]]:
+    """Extract runner-summary-confirmed checks from clean &&-chained commands."""
+    from daemonstate.check_identity import parse_check_command
+
+    if "&&" not in command:
+        return []
+    flat = re.sub(r"\\\r?\n", " ", command)
+    found: list[dict[str, Any]] = []
+    for seg in (s.strip() for s in flat.split("&&") if s.strip()):
+        if any(tok in seg for tok in (";", "||", "$(", "`", "\n")):
+            continue
+        ident = parse_check_command(seg, cwd)
+        if not ident.verification or not ident.family:
+            continue
+        summary = parse_verification_summary(output, ident.family)
+        if summary not in {"passed", "failed"}:
+            continue
+        found.append({
+            "command_key": ident.key, "command": seg, "normalized_command": ident.command,
+            "display_command": ident.display, "cwd": ident.cwd, "check_family": ident.family,
+            "piped": ident.piped, "status": summary, "exit_code": 0 if summary == "passed" else 1,
+            "source_event_id": event_id, "source_event_sha256": content_sha256,
+            "source_sequence_number": sequence_number, "occurred_at": occurred_at,
+            "verification_check": True,
+        })
+    return found

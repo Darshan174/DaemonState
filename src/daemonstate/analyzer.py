@@ -10,7 +10,7 @@ from typing import Any
 
 from daemonstate.async_linker import AsyncResultLinker
 from daemonstate.check_identity import covers_check, parse_check_command
-from daemonstate.check_outcomes import verification_outcome
+from daemonstate.check_outcomes import extract_chained_checks, verification_outcome
 from daemonstate.models import SessionEvent, sha256_text
 from daemonstate.safety import (
     INJECTION_RISK_LIMIT,
@@ -49,6 +49,9 @@ _NESTED_HANDOFF_MARKERS = (
 )
 
 
+_FUTURE_PREAMBLE = re.compile(r"^(?:I(?:'ll| will| am going to)|Let me|Let's|I'm (?:going to|checking|reading|looking))\b", re.I)
+
+
 def _is_nested_handoff_blob(text: str) -> bool:
     return bool(text) and any(m in text for m in _NESTED_HANDOFF_MARKERS)
 _GIT_COMMIT_OUT = re.compile(r"^\[([^\s\]]+)\s+([0-9a-f]{7,40})\]\s+(.+)$", re.M)
@@ -64,7 +67,7 @@ def _record_git_facts(session_git: dict[str, Any], cmd_str: str, out_str: str) -
         cm = _GIT_COMMIT_OUT.search(out_str)
         if cm:
             session_git["branches"].append(cm.group(1))
-            session_git["commits"].append(f"{cm.group(2)[:7]} ({cm.group(1)}): {cm.group(3)[:60]}")
+            session_git["commits"].append(f"{cm.group(2)[:7]} ({cm.group(1)}): {cm.group(3).strip()[:60]}")
     if "git push" in cmd_str:
         pm = _GIT_PUSH_BRANCH.search(out_str)
         if pm and not _GIT_FILE_EXT.search(pm.group(1)):
@@ -251,7 +254,9 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
             text = event.content or ""
             if redact_text(text) == text and prompt_injection_risk(text) < INJECTION_RISK_LIMIT:
                 timeline.assistant(event, text)
-                final_assistant_id, final_assistant_text, final_assistant_seq = event.event_id, text, event.sequence_number
+                is_preamble = len(text) < 160 and bool(_FUTURE_PREAMBLE.match(text.lstrip()))
+                if not is_preamble or final_assistant_id is None:
+                    final_assistant_id, final_assistant_text, final_assistant_seq = event.event_id, text, event.sequence_number
         record = _command_record(event, payload)
         out_str = str(payload.get("async_result_output") or event.content or "")
         is_nested_tool = event.event_type in {"tool_result", "command_result"} and _is_nested_handoff_blob(out_str)
@@ -261,6 +266,13 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
         if record is not None:
             command_runs[record["command_key"]].append(record)
             timeline.check(event, record)
+            if not record["verification_check"] and not is_nested_tool:
+                for sub in extract_chained_checks(
+                    event.event_id, event.content_sha256, event.sequence_number,
+                    event.occurred_at, record["command"], record["cwd"], out_str,
+                ):
+                    command_runs[sub["command_key"]].append(sub)
+                    timeline.check(event, sub)
         elif (
             event.event_type == "command_result"
             and event.role not in {"system", "developer"}
@@ -371,25 +383,17 @@ def analyze_events(events: Iterable[SessionEvent], *, boundary_sequence: int | N
     edited_files = sorted({p for _, paths in file_edits for p in paths})
     session_git["branches"] = list(dict.fromkeys(session_git["branches"]))
     return {
-        "scanned_events": len(ordered),
-        "reviewed_events": min(eligible, MAX_RECENT_EVENTS),
-        "async_linked": linker.linked_results,
-        "async_unlinked": linker.unlinked_results,
-        "async_ambiguous": linker.ambiguous_origins,
-        "async_ignored_completed": linker.ignored_completed_polls,
-        "secrets_blocked": sensitive,
-        "injections_blocked": injections,
+        "scanned_events": len(ordered), "reviewed_events": min(eligible, MAX_RECENT_EVENTS),
+        "async_linked": linker.linked_results, "async_unlinked": linker.unlinked_results,
+        "async_ambiguous": linker.ambiguous_origins, "async_ignored_completed": linker.ignored_completed_polls,
+        "secrets_blocked": sensitive, "injections_blocked": injections,
         "nested_handoffs_filtered": nested_filtered,
         "latest_checks": sorted(latest_checks, key=lambda r: (r["source_sequence_number"], r["source_event_id"])),
-        "timeline": timeline.to_dict(),
-        "spans": spans,
-        "edited_files": edited_files,
-        "session_git": session_git,
-        "latest_user_seq": latest_user_seq,
+        "timeline": timeline.to_dict(), "spans": spans, "edited_files": edited_files,
+        "session_git": session_git, "latest_user_seq": latest_user_seq,
         "final_assistant": (
             {"event_id": final_assistant_id, "sequence_number": final_assistant_seq, "text": final_assistant_text}
-            if final_assistant_id and final_assistant_text
-            else None
+            if final_assistant_id and final_assistant_text else None
         ),
         "limitations": limitations,
     }

@@ -20,7 +20,7 @@ from daemonstate.git_store import (
     resolve_git_root,
     save_checkpoint,
 )
-from daemonstate.hooks import install_hooks, run_doctor, run_hook
+from daemonstate.hooks import install_hooks, register_antigravity_mcp, run_doctor, run_hook
 from daemonstate.models import SessionTranscript
 from daemonstate.parsers import ALL_PROVIDERS, discover_latest_session, discover_sessions
 from daemonstate.parsers.antigravity import parse_antigravity_file
@@ -88,6 +88,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         existing["mcpServers"] = servers
         mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         wrote_mcp = str(mcp_path)
+        register_antigravity_mcp()
 
     hooks_info = install_hooks(root, scope="project", target="all") if args.install_hooks else None
     payload = {
@@ -289,6 +290,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Live compile:    {report['compile_ms']}ms (0 LLM calls)")
     print(f"  Git checkpoints: {report['checkpoints_saved']} saved")
     print(f"  .mcp.json:       {'configured' if report['mcp_json_configured'] else 'not configured (run daemonstate init --write-mcp)'}")
+    print(f"  Antigravity MCP: {'configured' if report.get('antigravity_mcp_configured') else 'not configured (run daemonstate init --write-mcp)'}")
     hook_state = ", ".join(
         h for h, ok in (
             ("claude", report["claude_hooks_configured"]),
@@ -343,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cp.add_argument("--json", action="store_true")
     p_cp.set_defaults(func=cmd_checkpoints)
 
-    p_sr = sub.add_parser("search", help="Search 100% of the latest local session transcript.")
+    p_sr = sub.add_parser("search", help="Search 100%% of the latest local session transcript.")
     p_sr.add_argument("query")
     p_sr.add_argument("--repo", default=".")
     p_sr.add_argument("--all", dest="all_repos", action="store_true")
@@ -362,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk = sub.add_parser("hook", help="Internal lifecycle hook entrypoint (pre-compact | stop | session-start).")
     p_hk.add_argument("event", choices=["pre-compact", "stop", "session-start"])
     p_hk.add_argument("--repo", default=None)
-    p_hk.add_argument("--format", choices=["claude", "plain"], default="claude")
+    p_hk.add_argument("--format", choices=["claude", "antigravity", "plain"], default="claude")
     p_hk.set_defaults(func=cmd_hook)
 
     p_doc = sub.add_parser("doctor", help="Diagnose harnesses, hooks, MCP config, and live compile speed.")

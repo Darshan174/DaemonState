@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import time
@@ -20,7 +21,7 @@ from daemonstate.git_store import (
     save_checkpoint,
 )
 from daemonstate.parsers import ALL_PROVIDERS, discover_latest_session, discover_sessions
-from daemonstate.parsers.antigravity import antigravity_brain_dir
+from daemonstate.parsers.antigravity import antigravity_brain_dir, parse_antigravity_file
 from daemonstate.parsers.claude import claude_project_dirs, parse_claude_file
 from daemonstate.parsers.codex import codex_sessions_dir
 from daemonstate.parsers.cursor import cursor_projects_dir
@@ -42,6 +43,10 @@ _AFFIRMATION_RULE = (
 def _daemonstate_cmd() -> str:
     exe = shutil.which("daemonstate")
     return exe if exe else f"{sys.executable} -m daemonstate.cli"
+
+
+def antigravity_config_dir() -> Path:
+    return Path(os.environ.get("ANTIGRAVITY_CONFIG_DIR") or (Path.home() / ".gemini" / "config")).expanduser()
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -71,6 +76,26 @@ def _has_cmd(entries: list[Any], needle: str) -> bool:
     return False
 
 
+def register_antigravity_mcp(*, config_dir: Path | None = None) -> dict[str, Any]:
+    """Idempotently register DaemonState stdio MCP server in Antigravity's mcp_config.json."""
+    cfg_dir = config_dir or antigravity_config_dir()
+    target = cfg_dir / "mcp_config.json"
+    data = _load_json(target)
+    servers = dict(data.get("mcpServers") or {})
+    exe = shutil.which("daemonstate") or sys.executable
+    entry = (
+        {"command": exe, "args": ["mcp"]}
+        if Path(exe).name == "daemonstate"
+        else {"command": sys.executable, "args": ["-m", "daemonstate.cli", "mcp"]}
+    )
+    changed = servers.get("daemonstate") != entry
+    if changed:
+        servers["daemonstate"] = entry
+        data["mcpServers"] = servers
+        _write_json(target, data)
+    return {"path": str(target), "changed": changed}
+
+
 def _install_claude(root: Path, scope: str, cmd: str) -> dict[str, Any]:
     target = (Path.home() / ".claude" / "settings.json") if scope == "user" else (root / ".claude" / "settings.json")
     data = _load_json(target)
@@ -97,16 +122,17 @@ def _install_claude(root: Path, scope: str, cmd: str) -> dict[str, Any]:
 
 
 def _install_antigravity(root: Path, scope: str, cmd: str) -> dict[str, Any]:
-    base = (Path.home() / ".gemini" / "config") if scope == "user" else (root / ".agents")
+    base = antigravity_config_dir() if scope == "user" else (root / ".agents")
     hooks_path = base / "hooks.json"
     data = _load_json(hooks_path)
+    desired = {
+        "SessionStart": [{"type": "command", "command": f"{cmd} hook session-start --format antigravity", "timeout": 5}],
+        "Stop": [{"type": "command", "command": f"{cmd} hook stop --format antigravity", "timeout": 5}],
+    }
     changed = False
     added: list[str] = []
-    if "daemonstate-continuity" not in data:
-        data["daemonstate-continuity"] = {
-            "SessionStart": [{"type": "command", "command": f"{cmd} hook session-start --format plain", "timeout": 5}],
-            "Stop": [{"type": "command", "command": f"{cmd} hook stop", "timeout": 5}],
-        }
+    if data.get("daemonstate-continuity") != desired:
+        data["daemonstate-continuity"] = desired
         _write_json(hooks_path, data)
         changed = True
         added.extend(["SessionStart", "Stop"])
@@ -118,7 +144,19 @@ def _install_antigravity(root: Path, scope: str, cmd: str) -> dict[str, Any]:
         rule_path.write_text(rule_content, encoding="utf-8")
         changed = True
         added.append("always_on_rule")
-    return {"target": "antigravity", "path": str(hooks_path), "rule_path": str(rule_path), "changed": changed, "installed": added}
+
+    mcp_res = register_antigravity_mcp()
+    if mcp_res["changed"]:
+        changed = True
+        added.append("mcp_config")
+    return {
+        "target": "antigravity",
+        "path": str(hooks_path),
+        "rule_path": str(rule_path),
+        "mcp_path": mcp_res["path"],
+        "changed": changed,
+        "installed": added,
+    }
 
 
 def _install_cursor(root: Path, scope: str, cmd: str) -> dict[str, Any]:
@@ -196,9 +234,7 @@ def _read_hook_stdin() -> dict[str, Any]:
         return {}
     try:
         raw = sys.stdin.read().strip()
-        if not raw:
-            return {}
-        data = json.loads(raw)
+        data = json.loads(raw) if raw else {}
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
@@ -211,7 +247,7 @@ def _compact_injection(pack_dict: dict[str, Any]) -> str:
     ]
     goal = (pack_dict.get("timeline") or {}).get("active_goal")
     if goal and goal.get("text"):
-        lines.append(f"Active goal (#{goal.get('sequence_number')}): {' '.join(str(goal['text']).split())[:200]}")
+        lines.append(f"Active goal (#{goal.get('sequence_number')}): {' '.join(str(goal['text']).split())[:220]}")
     active_checks = [
         c for c in (pack_dict.get("latest_checks") or [])
         if c.get("pinned") and c.get("capture_state") != "superseded"
@@ -233,6 +269,19 @@ def _compact_injection(pack_dict: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _resolve_hook_cwd(repo_path: str | None, payload: dict[str, Any]) -> Path:
+    raw_cwd = repo_path or payload.get("cwd")
+    if not raw_cwd:
+        wpaths = payload.get("workspacePaths")
+        if isinstance(wpaths, list) and wpaths:
+            raw_cwd = wpaths[0]
+    cwd = str(raw_cwd or ".")
+    try:
+        return resolve_git_root(cwd)
+    except GitStoreError:
+        return Path(cwd).expanduser().resolve()
+
+
 def run_hook(
     event_name: str,
     *,
@@ -242,21 +291,18 @@ def run_hook(
 ) -> dict[str, Any] | str:
     """Execute a fail-open lifecycle hook for PreCompact, Stop, or SessionStart."""
     payload = stdin_payload if stdin_payload is not None else _read_hook_stdin()
-    cwd = repo_path or payload.get("cwd") or "."
-    try:
-        root = resolve_git_root(cwd)
-    except GitStoreError:
-        root = Path(cwd).expanduser().resolve()
+    root = _resolve_hook_cwd(repo_path, payload)
 
     if event_name in {"pre-compact", "stop"}:
         transcript = None
-        tpath = payload.get("transcript_path")
+        tpath = payload.get("transcript_path") or payload.get("transcriptPath")
         if isinstance(tpath, str) and Path(tpath).is_file():
-            transcript = parse_claude_file(Path(tpath))
+            tp = Path(tpath)
+            transcript = parse_antigravity_file(tp, repo_roots=[root]) if tp.name == "transcript_full.jsonl" else parse_claude_file(tp)
         if transcript is None:
             transcript = discover_latest_session(root)
         if transcript is None:
-            return {"ok": True, "action": "noop", "reason": "no_session"}
+            return {} if output_format == "antigravity" else {"ok": True, "action": "noop", "reason": "no_session"}
         try:
             priors = load_recent_checkpoints(root, limit=5, exclude_session_id=transcript.session_id)
         except GitStoreError:
@@ -267,6 +313,8 @@ def run_hook(
             saved = save_checkpoint(root, pack)
         except GitStoreError:
             saved = None
+        if output_format == "antigravity":
+            return {}
         return {"ok": True, "action": "checkpoint_saved", "ref": (saved or {}).get("ref"), "latency_ms": pack.latency_ms}
 
     if event_name == "session-start":
@@ -284,13 +332,15 @@ def run_hook(
         text = _compact_injection(pack_dict)
         if output_format == "plain":
             return text
+        if output_format == "antigravity":
+            return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
         return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
 
-    return {"ok": False, "error": f"Unknown hook event: {event_name}"}
+    return {} if output_format == "antigravity" else {"ok": False, "error": f"Unknown hook event: {event_name}"}
 
 
 def run_doctor(repo_path: Path) -> dict[str, Any]:
-    """Diagnose repo git state, all 5 local harnesses, hooks, MCP config, and compile speed."""
+    """Diagnose repo git state, all 5 local harnesses, hooks, MCP configs, and compile speed."""
     try:
         root = resolve_git_root(repo_path)
         branch = current_branch(root)
@@ -313,6 +363,7 @@ def run_doctor(repo_path: Path) -> dict[str, Any]:
     compile_ms = compile_handoff(sessions[0], repo_path=root).latency_ms if sessions else None
 
     mcp_configured = "daemonstate" in (_load_json(root / ".mcp.json").get("mcpServers") or {})
+    agy_mcp_configured = "daemonstate" in (_load_json(antigravity_config_dir() / "mcp_config.json").get("mcpServers") or {})
     claude_hooks = any(
         _has_cmd((_load_json(p).get("hooks") or {}).get("PreCompact") or [], _HOOK_MARKER)
         or _has_cmd((_load_json(p).get("hooks") or {}).get("SessionStart") or [], _HOOK_MARKER)
@@ -320,24 +371,17 @@ def run_doctor(repo_path: Path) -> dict[str, Any]:
     )
     agy_hooks = any(
         "daemonstate-continuity" in _load_json(p)
-        for p in (root / ".agents" / "hooks.json", Path.home() / ".gemini" / "config" / "hooks.json")
+        for p in (root / ".agents" / "hooks.json", antigravity_config_dir() / "hooks.json")
     )
     cursor_hooks = any(
         _has_cmd((_load_json(p).get("hooks") or {}).get("sessionStart") or [], _HOOK_MARKER)
         for p in (root / ".cursor" / "hooks.json", Path.home() / ".cursor" / "hooks.json")
     )
     return {
-        "repo_root": str(root),
-        "git_ok": git_ok,
-        "branch": branch,
-        "harnesses": harnesses,
-        "sessions_discovered": len(sessions),
-        "sessions_by_provider": by_provider,
-        "discover_ms": discover_ms,
-        "compile_ms": compile_ms,
-        "checkpoints_saved": len(checkpoints),
-        "mcp_json_configured": mcp_configured,
-        "claude_hooks_configured": claude_hooks,
-        "antigravity_hooks_configured": agy_hooks,
+        "repo_root": str(root), "git_ok": git_ok, "branch": branch, "harnesses": harnesses,
+        "sessions_discovered": len(sessions), "sessions_by_provider": by_provider,
+        "discover_ms": discover_ms, "compile_ms": compile_ms, "checkpoints_saved": len(checkpoints),
+        "mcp_json_configured": mcp_configured, "antigravity_mcp_configured": agy_mcp_configured,
+        "claude_hooks_configured": claude_hooks, "antigravity_hooks_configured": agy_hooks,
         "cursor_hooks_configured": cursor_hooks,
     }

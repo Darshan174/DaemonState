@@ -34,6 +34,7 @@ def _setup_repo_with_codex_log(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setenv("CLAUDE_HOME", str(tmp_path / ".empty-claude"))
     monkeypatch.setenv("OPENCODE_HOME", str(tmp_path / ".empty-opencode"))
+    monkeypatch.setenv("ANTIGRAVITY_CONFIG_DIR", str(tmp_path / ".empty-agy-cfg"))
     return repo
 
 

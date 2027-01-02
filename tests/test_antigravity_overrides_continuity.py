@@ -138,7 +138,8 @@ def test_nested_pasted_handoff_never_contaminates_current_session():
     assert any("attached/nested prior handoff" in item for item in pack.limitations)
 
 
-def test_antigravity_parser_and_universal_hooks_and_cross_day_memory(tmp_path: Path):
+def test_antigravity_parser_and_universal_hooks_and_cross_day_memory(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ANTIGRAVITY_CONFIG_DIR", str(tmp_path / ".agy-cfg"))
     repo = tmp_path / "agy-repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
@@ -213,7 +214,61 @@ def test_antigravity_parser_and_universal_hooks_and_cross_day_memory(tmp_path: P
     assert (repo / ".cursor" / "rules" / "daemonstate-continuity.mdc").is_file()
     assert (repo / "AGENTS.md").is_file()
 
-    # Plain-text session-start hook output (for Antigravity / Cursor)
+    # Plain-text session-start hook output (for Cursor) and Antigravity strict protojson output
     plain = run_hook("session-start", repo_path=str(repo), stdin_payload={}, output_format="plain")
     assert isinstance(plain, str) and "Resumed" in plain
+    agy_start = run_hook(
+        "session-start",
+        repo_path=None,
+        stdin_payload={"workspacePaths": [str(repo)], "conversationId": "c-new"},
+        output_format="antigravity",
+    )
+    assert isinstance(agy_start, dict) and "injectSteps" in agy_start
+    assert "systemMessage" in agy_start["injectSteps"][0]["systemMessage"]
+    agy_stop = run_hook(
+        "stop",
+        repo_path=None,
+        stdin_payload={"workspacePaths": [str(repo)], "transcriptPath": str(tfile)},
+        output_format="antigravity",
+    )
+    assert agy_stop == {}
     assert install_hooks(repo, scope="project", target="all")["changed"] is False
+
+
+def test_help_no_crash_and_chained_checks_and_latest_goal_and_pasted_reply_filter(tmp_path: Path, monkeypatch):
+    from daemonstate.analyzer import analyze_events
+    from daemonstate.cli import build_parser
+
+    # 1. CLI --help must never crash with argparse % formatting
+    help_text = build_parser().format_help()
+    assert "search" in help_text and "100%" in help_text
+
+    # 2. Antigravity MCP registration respects ANTIGRAVITY_CONFIG_DIR
+    agy_cfg = tmp_path / "agy-cfg"
+    monkeypatch.setenv("ANTIGRAVITY_CONFIG_DIR", str(agy_cfg))
+    from daemonstate.hooks import register_antigravity_mcp
+
+    reg = register_antigravity_mcp()
+    assert reg["changed"] is True
+    assert "daemonstate" in json.loads((agy_cfg / "mcp_config.json").read_text())["mcpServers"]
+
+    # 3. Latest substantive request beats an ancient pivot; pasted reply excluded from constraints; && checks extracted; preamble skipped
+    events = [
+        SessionEvent("u1", 1, "user_request", "user", "Actually let's compare with competitors first."),
+        SessionEvent("a1", 2, "assistant_update", "assistant", "Completed competitive audit."),
+        SessionEvent("u2", 3, "user_request", "user", "Go ahead and engineer the nested handoff contamination fix thoroughly."),
+        SessionEvent(
+            "c1", 4, "command_result", "tool",
+            "All checks passed!\n57 passed in 2.7s",
+            payload={"command": "ruff check src tests && pytest -q", "cwd": "/repo", "exit_code": 0},
+        ),
+        SessionEvent("a2", 5, "assistant_update", "assistant", "Fixed nested handoff contamination and verified all 57 tests pass."),
+        SessionEvent("a3", 6, "assistant_update", "assistant", "I'll read the output now."),
+        SessionEvent("u3", 7, "user_request", "user", "heres anti gravity reply: Resumed Antigravity session 123. Open a brand-new chat without pasting anything."),
+    ]
+    res = analyze_events(events)
+    assert res["timeline"]["active_goal"]["sequence_number"] == 3
+    assert not any("without pasting anything" in c["text"] for c in res["timeline"]["constraints"])
+    assert res["final_assistant"]["sequence_number"] == 5
+    fams = {c["check_family"] for c in res["latest_checks"] if c.get("verification_check") and c["status"] == "passed"}
+    assert {"ruff", "pytest"} <= fams

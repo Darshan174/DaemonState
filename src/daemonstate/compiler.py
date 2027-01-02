@@ -24,10 +24,27 @@ def markdown_fence_for(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
+_DURABLE_GUARDRAIL = re.compile(
+    r"\b(?:never|do not|don't|dont|must not|avoid|read.only|zero.llm|preserve|keep\s+\S+\s+intact)\b",
+    re.I,
+)
+_EPHEMERAL_PRIOR = re.compile(
+    r"(?:dis(?:c)?ussion only|plan first|make changes yet|watch for:|resumed\s+\w+\s+session|open a brand-new|rate this)",
+    re.I,
+)
+
+
 def _compact_preview(text: str, max_chars: int = 240) -> str:
     plain = re.sub(r"(?ms)^\s*(```+|~~~+).*?^\s*\1\s*$", " [code] ", text)
     one = " ".join(plain.split())
-    return one if len(one) <= max_chars else one[: max_chars - 1].rstrip() + "…"
+    if len(one) <= max_chars:
+        return one
+    cut = one[: max_chars - 1]
+    for sep in (". ", "; ", " "):
+        idx = cut.rfind(sep, max_chars // 2)
+        if idx > 0:
+            return cut[: idx + (1 if sep == ". " else 0)].rstrip() + "…"
+    return cut.rstrip() + "…"
 
 
 def render_current_state(
@@ -44,7 +61,7 @@ def render_current_state(
         lines.append(f"- **Active goal{tag} (#{goal['sequence_number']}):** {_compact_preview(goal['text'], 220)}")
     final_asst = analysis.get("final_assistant")
     if final_asst and final_asst.get("text"):
-        lines.append(f"- **Where last session stopped (#{final_asst['sequence_number']}):** {_compact_preview(final_asst['text'], 260)}")
+        lines.append(f"- **Where last session stopped (#{final_asst['sequence_number']}):** {_compact_preview(final_asst['text'], 420)}")
 
     active_checks = [
         c for c in (analysis.get("latest_checks") or [])
@@ -86,16 +103,8 @@ def render_current_state(
 def render_latest_checks(latest_checks: list[dict[str, Any]], *, max_chars: int) -> str:
     """Render up to 8 active verification checks, prioritizing failures/stale/unknowns."""
     records = sorted(
-        (
-            item
-            for item in latest_checks
-            if item.get("pinned") and item.get("capture_state") != "superseded"
-        ),
-        key=lambda r: (
-            r["status"] == "passed" and not r.get("stale_after_edit"),
-            -int(r["source_sequence_number"]),
-            r["source_event_id"],
-        ),
+        (i for i in latest_checks if i.get("pinned") and i.get("capture_state") != "superseded"),
+        key=lambda r: (r["status"] == "passed" and not r.get("stale_after_edit"), -int(r["source_sequence_number"]), r["source_event_id"]),
     )
     if not records:
         return ""
@@ -161,7 +170,7 @@ def render_prior_branch_context(
                 prior_failed.append((tag, c))
         for item in (cp.get("timeline") or {}).get("constraints") or []:
             txt = str(item.get("text") or "")
-            if txt and txt not in visible and txt not in seen_constraints:
+            if txt and txt not in visible and txt not in seen_constraints and _DURABLE_GUARDRAIL.search(txt) and not _EPHEMERAL_PRIOR.search(txt):
                 seen_constraints.add(txt)
                 prior_constraints.append((tag, item))
 
@@ -359,19 +368,11 @@ def compile_handoff(
     omitted_count = len({sp["source_event_id"] for sp in analysis["spans"]} - {sp["source_event_id"] for sp in selected})
     latency_ms = round((time.perf_counter() - started) * 1000, 2)
     return HandoffPack(
-        schema_version=SCHEMA_VERSION,
-        provider=transcript.provider,
-        session_id=transcript.session_id,
-        boundary_sequence=effective_boundary,
-        token_budget=budget,
-        estimated_tokens=(len(markdown) + 3) // 4,
-        markdown=markdown,
-        markdown_sha256=sha256_text(markdown),
-        latency_ms=latency_ms,
-        latest_checks=analysis["latest_checks"],
-        timeline=analysis["timeline"],
-        spans=selected,
-        repo_map=repo_map_data,
+        schema_version=SCHEMA_VERSION, provider=transcript.provider, session_id=transcript.session_id,
+        boundary_sequence=effective_boundary, token_budget=budget, estimated_tokens=(len(markdown) + 3) // 4,
+        markdown=markdown, markdown_sha256=sha256_text(markdown), latency_ms=latency_ms,
+        latest_checks=analysis["latest_checks"], timeline=analysis["timeline"],
+        spans=selected, repo_map=repo_map_data,
         stats={
             "scanned_events": analysis["scanned_events"], "reviewed_events": analysis["reviewed_events"],
             "selected_spans": len(selected), "omitted_events": omitted_count,

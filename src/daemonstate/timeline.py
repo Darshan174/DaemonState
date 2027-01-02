@@ -73,7 +73,17 @@ _STOP = frozenset(
 _PASSIVE_DOC = re.compile(
     r"^(?:[-*#>|]|unknown:|coverage\b|assessment axes:|linked tests|surface evidence:|"
     r"internal-chain|dependency meaning:|intended behavior:|completion status:|semantic delta|"
-    r"no exact|no repository|git status and syntax|they provide context|documented flows)",
+    r"no exact|no repository|git status and syntax|they provide context|documented flows|"
+    r"heres\s+\w+(?:\s+\w+)?\s+reply:|resumed\s+\w+\s+session\b|watch for:|pass criteria:|"
+    r"open a brand-new\b|\[?dis(?:c)?ussion only\]?|what\s+(?:ur|is your)\b|how about\b)",
+    re.I,
+)
+_PASTED_REPLY_LINE = re.compile(
+    r"(?i)^(?:heres\s+\w+(?:\s+\w+)?\s+reply:|resumed\s+(?:antigravity|claude|codex|cursor)\s+session\b|"
+    r"watch for:|pass criteria:|open a brand-new\b)"
+)
+_TINY_ACK = re.compile(
+    r"^(?:ok|okay|yes|yep|yeah|no|nope|continue|go ahead|proceed|push(?: changes)?|how about (?:now|this)|rate this(?: handoff)?)\b[\s.!?:]*$",
     re.I,
 )
 
@@ -124,7 +134,9 @@ def constraint_clauses(text: str) -> list[str]:
     clauses: list[str] = []
     for raw in re.split(r"(?<=[.!?])\s+|\n+|(?:\s+and\s+|\s*,\s*but\s+|\s+but\s+)(?=(?:never|don't|do not|avoid|without|always|must|keep|preserve)\b)", stripped, flags=re.I):
         line = raw.strip()
-        if not line or _PASSIVE_DOC.match(line):
+        if not line or _PASSIVE_DOC.match(line) or _PASTED_REPLY_LINE.match(line):
+            continue
+        if "resumed antigravity session" in line.lower() or "watch for:" in line.lower():
             continue
         clause = " ".join(line.split()).strip()
         if not clause or clause.endswith("?") or len(clause) > 220 or len(clause.split()) < 3:
@@ -256,14 +268,12 @@ class SessionTimeline:
         }
 
     def active_goal(self) -> dict[str, Any] | None:
-        """Return the latest substantive or pivoted user request."""
+        """Return the latest substantive user request (never letting an ancient pivot hide newer work)."""
         if not self.entries:
             return None
         for entry in reversed(self.entries):
-            if entry.get("role_kind") == "pivot" and len(entry["text"].split()) >= 4:
-                return entry
-        for entry in reversed(self.entries):
-            if len(entry["text"].split()) >= 5 and not _APPROVAL.fullmatch(entry["text"].strip(" .!")):
+            txt = entry["text"].strip()
+            if len(txt.split()) >= 5 and not _TINY_ACK.fullmatch(txt) and not _PASTED_REPLY_LINE.match(txt):
                 return entry
         return self.entries[-1]
 
